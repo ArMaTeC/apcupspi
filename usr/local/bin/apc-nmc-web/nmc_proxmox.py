@@ -808,6 +808,137 @@ def _pvepower_poll(local_vars, local_ok):
         traceback.print_exc()
 
 
+# ------------------------------------------------------------ live monitor rendering
+
+def _pve_elapsed(now, since):
+    try:
+        return max(0, int(now) - int(since))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pve_feed_live(fid, label, feed, cfg, now):
+    """JSON-safe live view of one UPS feed."""
+    feed = feed or {}
+    if feed.get("on_battery"):
+        cls, txt = "pill-warn", "on battery"
+    elif feed.get("reachable"):
+        cls, txt = "pill-ok", "on line"
+    else:
+        cls, txt = "pill-crit", "unreachable"
+    detail = []
+    if feed.get("charge") is not None:
+        detail.append("%.0f%%" % feed["charge"])
+    if feed.get("runtime") is not None:
+        detail.append(fmt_runtime({"battery.runtime": str(feed["runtime"])}))
+    if feed.get("on_battery") and feed.get("on_since"):
+        detail.append("on battery %ds" % _pve_elapsed(now, feed.get("on_since")))
+    elif feed.get("reachable") and feed.get("mains_since"):
+        detail.append("mains stable %ds" % _pve_elapsed(now, feed.get("mains_since")))
+    if feed.get("error"):
+        detail.append(str(feed["error"]))
+    if feed.get("ts"):
+        detail.append("polled %ds ago" % _pve_elapsed(now, feed.get("ts")))
+    else:
+        detail.append("no poll yet")
+    trigger = pve_feed_trigger_reason(feed, cfg, now)
+    if trigger:
+        detail.append("trigger: " + trigger)
+    return {"id": fid, "label": label, "cls": cls, "state": txt,
+            "detail": "; ".join(detail)}
+
+
+def _pve_rule_watch_text(rule, feeds, cfg, now):
+    """Explain what the background evaluator is currently waiting on."""
+    ids = _pve_rule_feed_ids(rule, cfg)
+    if not ids:
+        return "no UPS feeds configured"
+    bits = []
+    any_on_battery = False
+    for fid in ids:
+        feed = feeds.get(fid)
+        if not feed:
+            bits.append("%s: no UPS sample yet" % fid)
+            continue
+        if feed.get("on_battery"):
+            any_on_battery = True
+            bit = "%s: on battery" % fid
+            if feed.get("on_since"):
+                elapsed = _pve_elapsed(now, feed.get("on_since"))
+                limit = cfg.get("on_battery_s")
+                bit += " %ds" % elapsed
+                if limit:
+                    bit += "/%ds" % int(limit)
+            bits.append(bit)
+        elif feed.get("reachable"):
+            bit = "%s: on line" % fid
+            if feed.get("mains_since"):
+                bit += " stable %ds" % _pve_elapsed(now, feed.get("mains_since"))
+            bits.append(bit)
+        else:
+            bits.append("%s: unreachable" % fid)
+    lead = "waiting for trigger" if any_on_battery else "monitoring"
+    return "%s (%s)" % (lead, "; ".join(bits))
+
+
+def _pve_rule_live_text(rule, rs, feeds, cfg, now):
+    """Automation-state cell text shared by HTML and the live JSON endpoint."""
+    if not cfg.get("enabled"):
+        return "disabled"
+    state = []
+    if rs.get("trigger_since"):
+        state.append("triggered")
+        elapsed = _pve_elapsed(now, rs.get("trigger_since"))
+        delay = int(rule.get("delay_s") or 0)
+        if rule.get("shutdown") and not rs.get("shutdown_state") \
+                and not rs.get("would_shutdown") and elapsed < delay:
+            state.append("shutdown in %ds" % (delay - elapsed))
+    if rs.get("restore_since") and not rs.get("start_state") \
+            and not rs.get("would_start"):
+        state.append("power stable %ds" % _pve_elapsed(now, rs.get("restore_since")))
+    if rs.get("shutdown_state"):
+        state.append("shutdown " + str(rs.get("shutdown_state")))
+    if rs.get("start_state"):
+        state.append("start " + str(rs.get("start_state")))
+    if rs.get("would_shutdown"):
+        state.append("would shutdown (dry run)")
+    if rs.get("would_start"):
+        state.append("would start (dry run)")
+    if rs.get("last_error"):
+        state.append("error: " + str(rs.get("last_error")))
+    if state:
+        return "; ".join(state)
+    return _pve_rule_watch_text(rule, feeds, cfg, now)
+
+
+def pvepower_live_view():
+    """Small JSON snapshot polled by the Proxmox configuration page."""
+    cfg = pvepower_cfg()
+    st = pvepower_state()
+    now = time.time()
+    feeds = {}
+    for fid, label, _src in _pve_feed_defs(cfg):
+        feeds[fid] = _pve_feed_live(fid, label, st.get("feeds", {}).get(fid, {}),
+                                    cfg, now)
+    rules = {}
+    for rule in cfg.get("rules", []):
+        rid = rule.get("id")
+        if not rid:
+            continue
+        rules[rid] = {
+            "state": _pve_rule_live_text(rule, st.get("rules", {}).get(rid, {}),
+                                         st.get("feeds", {}), cfg, now),
+        }
+    if cfg.get("enabled") and not cfg.get("dry_run"):
+        mode, mode_cls = "ARMED", "pill-ok"
+    elif cfg.get("enabled"):
+        mode, mode_cls = "DRY RUN", "pill-crit"
+    else:
+        mode, mode_cls = "DISABLED", "pill-crit"
+    return {"ts": int(now), "mode": mode, "mode_cls": mode_cls,
+            "feeds": feeds, "rules": rules}
+
+
 # ------------------------------------------------------------ guest targeting helpers
 
 def _pve_guest_key(epid, guest):
@@ -1447,34 +1578,28 @@ def pg_proxmox(d, msg: "str | tuple" = ""):
     """Proxmox Power automation page."""
     cfg = pvepower_cfg()
     st = pvepower_state()
+    now = time.time()
     m = msgbox(msg)
     role = d.get("__role", "admin")
     may = role_post_ok(role, "/config/proxmox")
 
+    if cfg.get("enabled") and not cfg.get("dry_run"):
+        mode, mode_cls = "ARMED", "pill-ok"
+    elif cfg.get("enabled"):
+        mode, mode_cls = "DRY RUN", "pill-crit"
+    else:
+        mode, mode_cls = "DISABLED", "pill-crit"
     status_bits = []
-    status_bits.append('<span class="pill %s">%s</span>' % (
-        "pill-ok" if cfg.get("enabled") else "pill-crit",
-        "ARMED" if cfg.get("enabled") and not cfg.get("dry_run") else
-        ("DRY RUN" if cfg.get("enabled") else "DISABLED")))
+    status_bits.append('<span class="pill %s" id="pve-mode-pill">%s</span>' % (
+        mode_cls, mode))
     feeds_html = []
     for fid, label, _src in _pve_feed_defs(cfg):
-        f = st.get("feeds", {}).get(fid, {})
-        if f.get("on_battery"):
-            cls, txt = "pill-warn", "on battery"
-        elif f.get("reachable"):
-            cls, txt = "pill-ok", "on line"
-        else:
-            cls, txt = "pill-crit", "unreachable"
-        detail = []
-        if f.get("charge") is not None:
-            detail.append("%.0f%%" % f["charge"])
-        if f.get("runtime") is not None:
-            detail.append(fmt_runtime({"battery.runtime": str(f["runtime"])}))
-        if f.get("error"):
-            detail.append(f["error"])
-        feeds_html.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-            esc(fid), esc(label), '<span class="pill %s">%s</span>' % (cls, txt),
-            esc("; ".join(detail))))
+        live = _pve_feed_live(fid, label, st.get("feeds", {}).get(fid, {}), cfg, now)
+        feeds_html.append(
+            "<tr><td>%s</td><td>%s</td><td><span class='pill %s' id='pvefeed-state-%s'>%s</span></td>"
+            "<td id='pvefeed-detail-%s'>%s</td></tr>" % (
+                esc(fid), esc(label), live["cls"], esc(fid), live["state"],
+                esc(fid), esc(live["detail"])))
     feed_table = ("<table class='ev'><tr><th>ID</th><th>UPS Feed</th><th>State</th><th>Detail</th></tr>%s</table>"
                   % "".join(feeds_html))
 
@@ -1521,21 +1646,7 @@ def pg_proxmox(d, msg: "str | tuple" = ""):
     rrows = []
     for rule in sorted(cfg.get("rules", []), key=lambda r: (int(r.get("order") or 100), r.get("name") or r.get("id"))):
         rs = st.get("rules", {}).get(rule.get("id"), {})
-        state = []
-        if rs.get("trigger_since"):
-            state.append("triggered")
-        if rs.get("shutdown_state"):
-            state.append("shutdown " + str(rs.get("shutdown_state")))
-        if rs.get("start_state"):
-            state.append("start " + str(rs.get("start_state")))
-        if rs.get("would_shutdown"):
-            state.append("would shutdown (dry run)")
-        if rs.get("would_start"):
-            state.append("would start (dry run)")
-        if rs.get("last_error"):
-            state.append("error: " + str(rs.get("last_error")))
-        if not state:
-            state.append("idle")
+        state_txt = _pve_rule_live_text(rule, rs, st.get("feeds", {}), cfg, now)
         target = "%s %s on %s" % ("CT" if rule.get("kind") == "lxc" else "VM",
                                   rule.get("vmid"), rule.get("node"))
         acts = ""
@@ -1552,11 +1663,11 @@ def pg_proxmox(d, msg: "str | tuple" = ""):
                        if rule.get("shutdown") else "—")
         restore_txt = ("start after stable power + %ss" % int(rule.get("start_delay_s") or 0)
                        if rule.get("startup") else "—")
-        rrows.append("<tr id='rule-%s'><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+        rrows.append("<tr id='rule-%s'><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><span id='pverule-state-%s'>%s</span></td><td>%s</td></tr>" % (
             esc(rule.get("id", "")), esc(rule.get("name") or rule.get("id")),
             "yes" if rule.get("enabled") else "no",
             esc(target), esc(feeds), esc(trigger_txt), esc(restore_txt),
-            esc("; ".join(state)), acts))
+            esc(rule.get("id", "")), esc(state_txt), acts))
         if may:
             rrows.append("<tr><td colspan='8' style='padding-top:0'>%s</td></tr>" %
                          _pve_rule_form(d, cfg, rule))
@@ -1607,14 +1718,55 @@ pveum user token add ups@pve shutdown --privsep 0</pre>
 Use one API URL per node where possible. This feature controls guests directly and does not shut down the Proxmox host itself.</p></details>"""
 
     assignments_html = _pve_guest_cache_html(d, cfg, may)
+    live_js = """<script>
+(function () {
+    function setText(id, text) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = text || '';
+    }
+    function poll() {
+        fetch('/config/proxmox/live.json', {credentials: 'same-origin', cache: 'no-store'})
+            .then(function (r) {
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return r.json();
+            })
+            .then(function (d) {
+                setText('pve-live-note', 'Live monitor: updated ' +
+                    new Date().toLocaleTimeString() + ' — background UPS poll runs every 10 seconds');
+                var mode = document.getElementById('pve-mode-pill');
+                if (mode && d.mode) {
+                    mode.textContent = d.mode;
+                    mode.className = 'pill ' + (d.mode_cls || 'pill-crit');
+                }
+                Object.keys(d.feeds || {}).forEach(function (fid) {
+                    var f = d.feeds[fid];
+                    var pill = document.getElementById('pvefeed-state-' + fid);
+                    if (pill) {
+                        pill.textContent = f.state || '';
+                        pill.className = 'pill ' + (f.cls || 'pill-crit');
+                    }
+                    setText('pvefeed-detail-' + fid, f.detail);
+                });
+                Object.keys(d.rules || {}).forEach(function (rid) {
+                    setText('pverule-state-' + rid, (d.rules[rid] || {}).state);
+                });
+            })
+            .catch(function () {
+                setText('pve-live-note', 'Live monitor: update failed — retrying');
+            });
+    }
+    poll();
+    setInterval(poll, 5000);
+})();
+</script>"""
     return """<h1 class="page">Proxmox Power</h1>%s
 <div class="card"><h3>Automation Status</h3><div class="pad">
-<p>%s</p>%s
+<p>%s</p><p class="mut" id="pve-live-note">Live monitor starting…</p>%s
 <p class="note">Shutdown triggers are evaluated only while a feed is on battery. Losing contact with a UPS is an alarm, never by itself a shutdown trigger. Automatic starts are limited to guests this automation shut down.</p>
 </div></div>
 <div class="card"><h3>1. Proxmox Clusters</h3><div class="pad">%s%s</div></div>
 <div class="card"><h3>2. UPS Feeds</h3><div class="pad">%s</div></div>
 <div class="card"><h3>3. Assign VM/LXC Power Actions</h3><div class="pad"><p class="note">Choose which discovered guests shut down when the UPS trigger conditions in step 4 are met. The protect action also powers the guest back on after mains power has remained stable.</p>%s<h4>Configured Power Rules</h4>%s</div></div>
-<div class="card"><h3>4. Trigger &amp; Recovery Settings</h3><div class="pad">%s</div></div>""" % (
+<div class="card"><h3>4. Trigger &amp; Recovery Settings</h3><div class="pad">%s</div></div>%s""" % (
         m, "".join(status_bits), feed_table, endpoints_html, token_help,
-        sources_html, assignments_html, rules_html, general)
+        sources_html, assignments_html, rules_html, general, live_js)

@@ -1153,3 +1153,30 @@ def test_pve_stale_pending_retries_and_dry_run_rearms(monkeypatch):
     second = store["pvepower"]["rules"]["r1"]
     assert second.get("would_shutdown") == 2011
     assert not second.get("would_start")
+
+
+def test_pve_live_monitor_exposes_countdown(monkeypatch):
+    cfg = _pve_test_cfg(rules=[_pve_rule()])
+    state = {"feeds": {"local": {
+        "reachable": True, "on_battery": True, "on_since": 1000,
+        "charge": 90, "runtime": 1800, "ts": 1006}}, "rules": {}}
+    monkeypatch.setattr(web, "pvepower_cfg", lambda: cfg)
+    monkeypatch.setattr(web, "pvepower_state", lambda: state)
+    monkeypatch.setattr(web.time, "time", lambda: 1007)
+
+    view = web.pvepower_live_view()
+    assert view["feeds"]["local"]["state"] == "on battery"
+    assert "on battery 7s" in view["feeds"]["local"]["detail"]
+    assert "polled 1s ago" in view["feeds"]["local"]["detail"]
+    assert "waiting for trigger" in view["rules"]["r1"]["state"]
+    assert "7s/10s" in view["rules"]["r1"]["state"]
+
+    rule = cfg["rules"][0]
+    armed = web._pve_rule_live_text(rule, {"trigger_since": 1005},
+                                    state["feeds"], cfg, 1006)
+    assert "triggered" in armed and "shutdown in 1s" in armed
+
+    h = web.pg_proxmox({"__role": "admin", "__csrf": "x"}, "")
+    assert "/config/proxmox/live.json" in h
+    assert "pvefeed-state-local" in h and "pverule-state-r1" in h
+    assert "waiting for trigger" in h

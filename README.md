@@ -251,7 +251,10 @@ from PVE-UPS, adapted for guest automation:
   start guests that this automation actually shut down after mains has been
   stable for the configured period;
 - default to **dry run**, which logs both the shutdown and recovery actions
-  it would take while sending nothing to Proxmox.
+  it would take while sending nothing to Proxmox;
+- show a live monitor with the last UPS poll, on-battery elapsed time,
+  trigger countdowns and recovery stability timers. The background evaluator
+  runs every 10 seconds even when the page is closed.
 
 Create the least-privilege token on Proxmox once, then save it in the UI:
 

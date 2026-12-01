@@ -13,6 +13,10 @@ granted the <i>Proxmox Power</i> capability.</p>
   on-battery countdown may optionally continue while contact is lost.</li>
  <li><b>Battery-only triggers.</b> Runtime, charge and low-battery conditions
   are evaluated only while the selected UPS feed is on battery.</li>
+ <li><b>Live monitor.</b> The status card refreshes every few seconds and
+  shows the last UPS poll, on-battery elapsed time, trigger countdowns and
+  recovery stability timers. The background evaluator itself runs every
+  10 seconds even when this page is closed.</li>
  <li><b>Start only what we stopped.</b> Automatic start applies only to
   guests this automation successfully shut down, and only after every feed
   selected by the rule has been reachable on mains for the configured

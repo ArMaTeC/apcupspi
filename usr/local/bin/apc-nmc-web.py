@@ -2609,6 +2609,9 @@ class H(BaseHTTPRequestHandler):
                 out["pos"] = max(0, pos)
             return self._send(200, json.dumps(out), "application/json",
                               {"Cache-Control": "no-store"})
+        if p == "/config/proxmox/live.json":
+            return self._send(200, json.dumps(pvepower_live_view()),
+                              "application/json", {"Cache-Control": "no-store"})
         d = self._d()
         if p == "/api/v1/vars":
             return self._send(200, json.dumps(d), "application/json")
