@@ -13,6 +13,14 @@
 setInterval(function () {
     fetch('/status.json?frag=1').then(r => r.json())
         .then(function (d) {
+            if (document.getElementById('stchart')) {
+                nmcLivePush('stchart', {
+                    'In V': d['input.voltage'],
+                    'Out V': d['output.voltage'],
+                    'Load %': d['ups.load'], 'W': d['ups.realpower'],
+                    'Batt %': d['battery.charge'],
+                    'Temp C': d['battery.temperature']});
+            }
             var f = d.frag || {};
             for (var k in f) {
                 var el = document.getElementById(k);
@@ -28,3 +36,10 @@ setInterval(function () {
             }
         }).catch(function () { });
 }, 5000);
+
+window.addEventListener('load', function () {
+    nmcLiveSeedFromLog('stchart', {
+        'In V': 'input.voltage', 'Out V': 'output.voltage',
+        'Load %': 'ups.load', 'W': 'ups.realpower',
+        'Batt %': 'battery.charge', 'Temp C': 'battery.temperature'});
+});

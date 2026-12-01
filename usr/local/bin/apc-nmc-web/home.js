@@ -73,3 +73,9 @@ setInterval(function () {
             }
         }).catch(function () { });   // stay silent on transient failures
 }, 10000);
+
+window.addEventListener('load', function () {
+    nmcLiveSeedFromLog('hchart', {
+        'Load %': 'ups.load', 'W': 'ups.realpower',
+        'Batt %': 'battery.charge', 'In V': 'input.voltage'});
+});

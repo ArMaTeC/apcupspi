@@ -408,50 +408,146 @@ function nmcSwap(el, html) {
 }
 
 var _nlc = {};
-/* Live multi-series line chart on a canvas. nmcLivePush(id, {name: v})
- * appends a sample (max 120 kept) and redraws; each series is normalized
- * to its own min/max so differing units co-exist; current values render
- * into #<id>lbl. */
-function nmcLivePush(id, vals) {
+var _NLC_WINDOW = 600;      // seconds shown by the live trend cards
+var _NLC_MAX = 120;         // one point every 5 s fills the window
+
+/* Live multi-series line chart on a canvas. Samples are timestamped,
+ * persisted in browser storage, and seeded from the persistent data log,
+ * so a page reload starts with the recent trend instead of an empty card.
+ * Each series is normalized to its own min/max so differing units co-exist;
+ * current values render into #<id>lbl. */
+function _nlcState(id) {
     var st = _nlc[id];
     if (!st) {
-        st = _nlc[id] = {buf: {}, cv: document.getElementById(id),
+        st = _nlc[id] = {buf: {}, loaded: false,
+                         cv: document.getElementById(id),
                          lbl: document.getElementById(id + 'lbl')};
     }
-    if (!st.cv) { delete _nlc[id]; return; }
-    var k, v, a;
-    for (k in vals) {
-        v = parseFloat(vals[k]);
-        if (isNaN(v)) continue;
-        a = st.buf[k] = st.buf[k] || [];
-        a.push(v);
-        if (a.length > 120) a.shift();
-    }
+    return st;
+}
+
+function _nlcLoad(id, st) {
+    if (st.loaded) return;
+    st.loaded = true;
+    try {
+        var saved = JSON.parse(localStorage.getItem('nmc-live-' + id) || '{}');
+        var now = Date.now() / 1000, cut = now - _NLC_WINDOW;
+        Object.keys(saved).forEach(function (k) {
+            var vals = saved[k], a = [];
+            if (!Array.isArray(vals)) return;
+            vals.forEach(function (p) {
+                var t = parseFloat(p && p[0]), v = parseFloat(p && p[1]);
+                if (!isNaN(t) && !isNaN(v) && t >= cut && t <= now + 30)
+                    a.push([t, v]);
+            });
+            if (a.length) st.buf[k] = a.slice(-_NLC_MAX);
+        });
+    } catch (e) { /* unavailable/corrupt storage — start fresh */ }
+}
+
+function _nlcTrim(st, now) {
+    var cut = now - _NLC_WINDOW;
+    Object.keys(st.buf).forEach(function (k) {
+        var a = st.buf[k];
+        while (a.length && a[0][0] < cut) a.shift();
+        while (a.length > _NLC_MAX) a.shift();
+        if (!a.length) delete st.buf[k];
+    });
+}
+
+function _nlcSave(id, st) {
+    try {
+        localStorage.setItem('nmc-live-' + id, JSON.stringify(st.buf));
+    } catch (e) { /* storage full/blocked — chart still works in memory */ }
+}
+
+function _nlcDraw(st) {
+    if (!st.cv) return;
     var cv = st.cv, ctx = cv.getContext('2d'), W = cv.width, H = cv.height;
+    var now = Date.now() / 1000, t0 = now - _NLC_WINDOW;
     ctx.clearRect(0, 0, W, H);
-    var keys = Object.keys(st.buf), i, j;
+    var keys = Object.keys(st.buf), i, j, a;
     var cols = ['#4ea1ff', '#7dd87d', '#ffb84d', '#ff6b6b', '#c084fc',
                 '#4dd0e1'];
     for (i = 0; i < keys.length; i++) {
         a = st.buf[keys[i]];
-        var lo = Math.min.apply(null, a), hi = Math.max.apply(null, a);
+        var vals = a.map(function (p) { return p[1]; });
+        var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
         var sp = (hi - lo) || 1;
         ctx.strokeStyle = cols[i % cols.length];
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         for (j = 0; j < a.length; j++) {
-            var x = 4 + j * ((W - 8) / 119);
-            var y = (H - 6) - ((a[j] - lo) / sp) * (H - 30);
-            if (j) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+            var x = 4 + ((a[j][0] - t0) / _NLC_WINDOW) * (W - 8);
+            x = Math.max(4, Math.min(W - 4, x));
+            var y = (H - 6) - ((a[j][1] - lo) / sp) * (H - 30);
+            // Join contiguous samples, but leave a visible gap where the
+            // browser/server was not recording (rather than inventing data).
+            if (j && a[j][0] - a[j - 1][0] <= 90) ctx.lineTo(x, y);
+            else ctx.moveTo(x, y);
         }
         ctx.stroke();
     }
     if (st.lbl) {
-        st.lbl.textContent = keys.map(function (kk) {
+        st.lbl.textContent = keys.length ? keys.map(function (kk) {
             var b = st.buf[kk];
-            return kk + ': ' + b[b.length - 1];
-        }).join('   ');
+            return kk + ': ' + b[b.length - 1][1];
+        }).join('   ') : 'Collecting first samples…';
     }
+}
+
+function nmcLivePush(id, vals) {
+    var st = _nlcState(id);
+    if (!st.cv) { delete _nlc[id]; return; }
+    _nlcLoad(id, st);
+    var now = Date.now() / 1000;
+    Object.keys(vals).forEach(function (k) {
+        var v = parseFloat(vals[k]);
+        if (isNaN(v)) return;
+        var a = st.buf[k] = st.buf[k] || [];
+        a.push([now, v]);
+    });
+    _nlcTrim(st, now);
+    _nlcSave(id, st);
+    _nlcDraw(st);
+}
+
+/* Merge rows from /datalog.json into a live chart. map is
+ * {chart label: datalog key}; rows are oldest -> newest with numeric ts. */
+function nmcLiveSeed(id, rows, map) {
+    var st = _nlcState(id);
+    if (!st.cv || !Array.isArray(rows)) { if (!st.cv) delete _nlc[id]; return; }
+    _nlcLoad(id, st);
+    var now = Date.now() / 1000;
+    Object.keys(map).forEach(function (k) {
+        var key = map[k], a = (st.buf[k] || []).slice();
+        rows.forEach(function (r) {
+            var t = parseFloat(r && r.ts), v = parseFloat(r && r[key]);
+            if (!isNaN(t) && !isNaN(v) && t >= now - _NLC_WINDOW &&
+                    t <= now + 30)
+                a.push([t, v]);
+        });
+        a.sort(function (x, y) { return x[0] - y[0]; });
+        var out = [];
+        a.forEach(function (p) {
+            if (!out.length || Math.abs(p[0] - out[out.length - 1][0]) > 1)
+                out.push(p);
+        });
+        if (out.length) st.buf[k] = out;
+    });
+    _nlcTrim(st, now);
+    _nlcSave(id, st);
+    _nlcDraw(st);
+}
+
+function nmcLiveSeedFromLog(id, map) {
+    if (!document.getElementById(id)) return;
+    nmcLiveSeed(id, [], map);       // paint browser-persisted samples now
+    fetch('/datalog.json?hours=0.17').then(function (r) {
+        return r.json();
+    }).then(function (rows) {
+        nmcLiveSeed(id, rows, map);
+    }).catch(function () { /* live samples still accumulate normally */ });
 }
 
 /* Help TOC quick-filter: substring match on title+blurb (data-h). */

@@ -97,7 +97,7 @@ def pg_home(d):
 <canvas id="hchart" width="960" height="200"
  style="width:100%%;height:auto"></canvas>
 <div class="note" id="hchartlbl" style="margin-top:4px">Collecting first samples&hellip;</div>
-<div class="note">Last 10 minutes, sampled every 5 s.</div>
+<div class="note">Last 10 minutes — live samples backed by the persistent data log.</div>
 </div></div>
 <div class="card"><div class="pad"><table class="kv">
 <tr><td class="lbl"><b>Model</b><br>%s</td>
@@ -333,7 +333,7 @@ def pg_status(d, msg: "str | tuple" = ""):
 <canvas id="stchart" width="960" height="200"
  style="width:100%%;height:auto"></canvas>
 <div class="note" id="stchartlbl" style="margin-top:4px">Collecting first samples&hellip;</div>
-<div class="note">Last 10 minutes, sampled every 5 s.</div>
+<div class="note">Last 10 minutes — live samples backed by the persistent data log.</div>
 </div></div>
 <div id="stEnv">%s</div>
 <script>%s</script>""" % (m, esc(d.get("ups.model", "UPS")), fr["stTop"],
