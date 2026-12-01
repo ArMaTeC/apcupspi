@@ -808,6 +808,48 @@ def _pvepower_poll(local_vars, local_ok):
         traceback.print_exc()
 
 
+# ------------------------------------------------------------ guest targeting helpers
+
+def _pve_guest_key(epid, guest):
+    return "%s|%s|%s|%s" % (epid, guest.get("node", ""),
+                            guest.get("kind", ""), guest.get("vmid", ""))
+
+
+def _pve_parse_guest_key(value):
+    parts = str(value or "").split("|")
+    if len(parts) != 4 or not all(parts):
+        return None
+    epid, node, kind, vmid = parts
+    try:
+        vmid = int(vmid)
+    except ValueError:
+        return None
+    return epid, node, kind, vmid
+
+
+def _pve_cached_guest_entries(cfg):
+    """[(endpoint, guest, cache-ts)] for all discovered guests."""
+    cache = load_state().get(PVEPOWER_GUESTS_KEY, {})
+    if not isinstance(cache, dict):
+        return []
+    out = []
+    for ep in cfg.get("endpoints", []):
+        ent = cache.get(ep.get("id")) or {}
+        for g in ent.get("guests", []) or []:
+            out.append((ep, g, int(ent.get("ts") or 0)))
+    return out
+
+
+def _pve_rule_for_guest(cfg, epid, node, kind, vmid, ignore_rid=""):
+    for r in cfg.get("rules", []):
+        if r.get("id") == ignore_rid:
+            continue
+        if (r.get("endpoint") == epid and r.get("node") == node and
+                r.get("kind") == kind and int(r.get("vmid") or 0) == int(vmid)):
+            return r
+    return None
+
+
 # ------------------------------------------------------------ form handling
 
 def _fv(form, key, default=""):
@@ -921,16 +963,20 @@ def _pve_save_rule(cfg, form):
         rid = _pve_unique_id(name or ("guest" + _fv(form, "rvmid")), ids)
     if not _PVE_ID_RE.match(rid):
         return None, "Rule id may use lowercase letters, digits, '-' and '_' only."
-    epid = _fv(form, "rendpoint")
+    picked = _pve_parse_guest_key(_fv(form, "rguest"))
+    if picked:
+        epid, node, kind, vmid = picked
+    else:
+        epid = _fv(form, "rendpoint")
+        node = _fv(form, "rnode")[:64]
+        kind = _fv(form, "rkind")
+        vmid = _pve_int(_fv(form, "rvmid"), None, 1, 999999999)
     if not _pve_find(c["endpoints"], epid):
         return None, "Choose a configured Proxmox endpoint."
-    node = _fv(form, "rnode")[:64]
     if not _PVE_NODE_RE.match(node):
         return None, "Node must be a valid Proxmox node name."
-    kind = _fv(form, "rkind")
     if kind not in ("qemu", "lxc"):
         return None, "Guest type must be qemu or lxc."
-    vmid = _pve_int(_fv(form, "rvmid"), None, 1, 999999999)
     if vmid is None:
         return None, "VMID must be a number."
     feeds = []
@@ -953,6 +999,10 @@ def _pve_save_rule(cfg, form):
     startup = bool(form.get("rstartup"))
     if not shutdown and not startup:
         return None, "A rule must shutdown, start, or both."
+    dupe = _pve_rule_for_guest(c, epid, node, kind, vmid, ignore_rid=rid)
+    if dupe:
+        return None, ("A rule already exists for that guest: %s." %
+                      (dupe.get("name") or dupe.get("id")))
     rule = {"id": rid, "name": name, "enabled": bool(form.get("renabled")),
             "endpoint": epid, "node": node, "kind": kind, "vmid": vmid,
             "feeds": feeds, "logic": logic, "shutdown": shutdown,
@@ -964,6 +1014,49 @@ def _pve_save_rule(cfg, form):
         return None, "A rule with that id already exists."
     else:
         c["rules"].append(rule)
+    return c, ""
+
+
+def _pve_quick_rule(cfg, form):
+    """Create a protect/shutdown-only rule directly from a discovered guest row."""
+    c = _json_copy(cfg)
+    epid = _fv(form, "qendpoint")
+    if not _pve_find(c["endpoints"], epid):
+        return None, "Choose a configured Proxmox endpoint."
+    node = _fv(form, "qnode")[:64]
+    if not _PVE_NODE_RE.match(node):
+        return None, "Node must be a valid Proxmox node name."
+    kind = _fv(form, "qkind")
+    if kind not in ("qemu", "lxc"):
+        return None, "Guest type must be qemu or lxc."
+    vmid = _pve_int(_fv(form, "qvmid"), None, 1, 999999999)
+    if vmid is None:
+        return None, "VMID must be a number."
+    if _pve_rule_for_guest(c, epid, node, kind, vmid):
+        return None, "A rule already exists for that guest."
+    action = _fv(form, "qaction", "protect")
+    if action not in ("protect", "shutdown"):
+        return None, "Choose a valid guest action."
+    feeds = []
+    for fid in form.get("qfeeds", []):
+        if fid == "local" or _pve_find(c["sources"], fid):
+            feeds.append(fid)
+    if not feeds:
+        feeds = [fid for fid, _l, _s in _pve_feed_defs(c)]
+    logic = _fv(form, "qlogic", "any")
+    if logic not in ("any", "all"):
+        logic = "any"
+    kind_label = "CT" if kind == "lxc" else "VM"
+    name = (_fv(form, "qname") or "%s %s" % (kind_label, vmid))[:64]
+    rid = _pve_unique_id(name or ("guest" + str(vmid)),
+                         {r.get("id") for r in c["rules"]})
+    rule = {"id": rid, "name": name, "enabled": True,
+            "endpoint": epid, "node": node, "kind": kind, "vmid": vmid,
+            "feeds": feeds, "logic": logic,
+            "shutdown": True, "startup": action == "protect",
+            "delay_s": 0, "start_delay_s": 0, "order": 100,
+            "force_stop_after_s": None}
+    c["rules"].append(rule)
     return c, ""
 
 
@@ -1016,11 +1109,15 @@ def do_proxmox(form):
             new, err = _pve_save_source(cfg, form)
         elif act == "save_rule":
             new, err = _pve_save_rule(cfg, form)
+        elif act == "quick_rule":
+            new, err = _pve_quick_rule(cfg, form)
         else:
             new, err = None, ""
         if new is not None:
             pvepower_save_cfg(new)
             log_event("Proxmox: power automation configuration updated.")
+            if act == "quick_rule":
+                return "msg-ok", "Guest power assignment saved."
             return "msg-ok", "Configuration saved."
         if err:
             return "msg-err", err
@@ -1119,6 +1216,39 @@ def _pve_endpoint_options(cfg, cur):
                    for e in cfg.get("endpoints", []))
 
 
+def _pve_discovered_guest_options(cfg, rule=None):
+    """Options for choosing a discovered cluster guest in the advanced rule form."""
+    rule = rule or {}
+    current = (rule.get("endpoint"), rule.get("node"), rule.get("kind"),
+               int(rule.get("vmid") or 0)) if rule else None
+    opts = ['<option value="">Manual target / not discovered…</option>']
+    for ep, g, _ts in _pve_cached_guest_entries(cfg):
+        if g.get("template"):
+            continue
+        key = _pve_guest_key(ep.get("id"), g)
+        kind = "CT" if g.get("kind") == "lxc" else "VM"
+        label = "%s · %s · %s %s" % (ep.get("name") or ep.get("id"),
+                                     g.get("node", "?"), kind, g.get("vmid", "?"))
+        if g.get("name"):
+            label += " — " + str(g.get("name"))
+        if g.get("status"):
+            label += " (%s)" % g.get("status")
+        selected = (current == (ep.get("id"), g.get("node"), g.get("kind"),
+                                int(g.get("vmid") or 0)))
+        opts.append('<option value="%s"%s>%s</option>'
+                    % (esc(key), " selected" if selected else "", esc(label)))
+    return "".join(opts)
+
+
+def _pve_quick_feed_boxes(cfg):
+    boxes = []
+    for fid, label, _src in _pve_feed_defs(cfg):
+        boxes.append('<label style="font-weight:normal;margin-right:8px;white-space:nowrap">'
+                     '<input type="checkbox" name="qfeeds" value="%s" checked> %s</label>'
+                     % (esc(fid), esc(label)))
+    return "".join(boxes)
+
+
 def _pve_small_post(d, act, hidden, text, cls="sec", confirm=""):
     inputs = "".join('<input type="hidden" name="%s" value="%s">' % (esc(k), esc(v))
                      for k, v in hidden.items())
@@ -1132,7 +1262,7 @@ def _pve_small_post(d, act, hidden, text, cls="sec", confirm=""):
 def _pve_endpoint_form(d, cfg, ep=None):
     ep = ep or {}
     eid = ep.get("id", "")
-    title = "Edit endpoint" if ep else "Add Proxmox endpoint"
+    title = "Edit cluster endpoint" if ep else "Add Proxmox cluster endpoint"
     secret_ph = "leave blank to keep the stored secret" if ep else "token secret (shown once by pveum)"
     return """<details style="margin:8px 0"><summary><b>%s</b></summary>
 <form method="post" action="/config/proxmox"><table class="kv">
@@ -1175,70 +1305,141 @@ def _pve_source_form(d, cfg, src=None):
 def _pve_rule_form(d, cfg, rule=None):
     rule = rule or {}
     rid = rule.get("id", "")
-    title = "Edit guest rule" if rule else "Add VM/LXC power rule"
+    title = "Edit guest rule" if rule else "Add custom VM/LXC power rule"
     selected = rule.get("feeds") or ["local"]
     force = rule.get("force_stop_after_s")
     endpoints = _pve_endpoint_options(cfg, rule.get("endpoint", ""))
     if not endpoints:
-        return '<p class="note">Add a Proxmox endpoint before creating guest rules.</p>'
+        return '<p class="note">Add a Proxmox cluster before creating guest rules.</p>'
+    guest_options = _pve_discovered_guest_options(cfg, rule)
+
+    rows = []
+    rows.append('<tr><td class="lbl">Rule Name</td><td>'
+                '<input name="rname" maxlength="64" value="%s" placeholder="database VM"></td></tr>'
+                % esc(rule.get("name", "")))
+    rows.append('<tr><td class="lbl">Enabled</td><td>%s</td></tr>'
+                % _pve_check("renabled", rule.get("enabled", True)))
+    rows.append('<tr><td class="lbl">Discovered Guest%s</td><td>'
+                '<select name="rguest" style="max-width:100%%">%s</select>'
+                '<div class="note">Choosing a discovered guest fills cluster, node, type and VMID automatically. '
+                'Use the manual target below only when discovery is unavailable.</div></td></tr>'
+                % (tip("Pick a VM/LXC discovered from the Proxmox cluster"), guest_options))
+    manual = ('<details style="margin-top:4px"><summary>Manual target / advanced</summary><table class="kv">'
+              '<tr><td class="lbl">Cluster Endpoint</td><td><select name="rendpoint">%s</select></td></tr>'
+              '<tr><td class="lbl">Node</td><td><input name="rnode" maxlength="64" value="%s"></td></tr>'
+              '<tr><td class="lbl">Guest</td><td><select name="rkind">'
+              '<option value="qemu"%s>VM (qemu)</option><option value="lxc"%s>LXC/CT</option></select> '
+              '<input name="rvmid" type="number" min="1" max="999999999" value="%s" style="width:110px"> VMID</td></tr>'
+              '</table></details>'
+              % (endpoints, esc(rule.get("node", "")),
+                 " selected" if rule.get("kind", "qemu") == "qemu" else "",
+                 " selected" if rule.get("kind") == "lxc" else "",
+                 esc(rule.get("vmid", ""))))
+    rows.append('<tr><td class="lbl">Target</td><td>%s</td></tr>' % manual)
+    rows.append('<tr><td class="lbl">UPS Feeds%s</td><td>%s</td></tr>'
+                % (tip("Choose every UPS feeding this guest. With none selected, all configured feeds are used."),
+                   _pve_feed_checkboxes(cfg, selected)))
+    rows.append('<tr><td class="lbl">Feed Logic%s</td><td><select name="rlogic">'
+                '<option value="any"%s>ANY selected UPS triggers</option>'
+                '<option value="all"%s>ALL selected UPS feeds must trigger</option></select></td></tr>'
+                % (tip("ANY suits split loads; ALL suits redundant power supplies where every feed must fail"),
+                   " selected" if rule.get("logic", "any") == "any" else "",
+                   " selected" if rule.get("logic") == "all" else ""))
+    rows.append('<tr><td class="lbl">When UPS Trigger Fires</td><td>'
+                '<label class="f" style="font-weight:normal">%s shut down this guest</label></td></tr>'
+                % _pve_check("rshutdown", rule.get("shutdown", True)))
+    rows.append('<tr><td class="lbl">When Power Is Restored</td><td>'
+                '<label class="f" style="font-weight:normal">%s start this guest after stable mains</label></td></tr>'
+                % _pve_check("rstartup", rule.get("startup", True)))
+    rows.append('<tr><td class="lbl">Shutdown Delay (s)%s</td><td>'
+                '<input name="rdelay" type="number" min="0" max="86400" value="%s"></td></tr>'
+                % (tip("Extra delay after the UPS trigger has armed; use ordering/delays for dependency sequencing"),
+                   esc(rule.get("delay_s", 0))))
+    rows.append('<tr><td class="lbl">Start Delay (s)</td><td>'
+                '<input name="rstartdelay" type="number" min="0" max="86400" value="%s"></td></tr>'
+                % esc(rule.get("start_delay_s", 0)))
+    rows.append('<tr><td class="lbl">Order%s</td><td>'
+                '<input name="rorder" type="number" min="0" max="9999" value="%s"></td></tr>'
+                % (tip("Lower numbers are evaluated and launched first"), esc(rule.get("order", 100))))
+    rows.append('<tr><td class="lbl">Force Stop After (s)%s</td><td>'
+                '<input name="rforce" type="number" min="5" max="3600" value="%s" placeholder="global default"></td></tr>'
+                % (tip("Blank uses the global force-stop setting"),
+                   "" if force is None else esc(force)))
+
     return """<details style="margin:8px 0"><summary><b>%s</b></summary>
 <form method="post" action="/config/proxmox"><table class="kv">
-%s<input type="hidden" name="act" value="save_rule"><input type="hidden" name="rid" value="%s">
-<tr><td class="lbl">Rule Name</td><td><input name="rname" maxlength="64" value="%s" placeholder="database VM"></td></tr>
-<tr><td class="lbl">Enabled</td><td>%s</td></tr>
-<tr><td class="lbl">Endpoint</td><td><select name="rendpoint">%s</select></td></tr>
-<tr><td class="lbl">Node</td><td><input name="rnode" maxlength="64" value="%s" required></td></tr>
-<tr><td class="lbl">Guest</td><td><select name="rkind"><option value="qemu"%s>VM (qemu)</option><option value="lxc"%s>LXC/CT</option></select>
-<input name="rvmid" type="number" min="1" max="999999999" value="%s" style="width:110px" required> VMID</td></tr>
-<tr><td class="lbl">UPS Feeds%s</td><td>%s</td></tr>
-<tr><td class="lbl">Feed Logic%s</td><td><select name="rlogic"><option value="any"%s>ANY feed triggers</option><option value="all"%s>ALL feeds must trigger</option></select></td></tr>
-<tr><td class="lbl">Actions</td><td><label class="f" style="font-weight:normal">%s shutdown on outage</label>
-<label class="f" style="font-weight:normal">%s start after power returns</label></td></tr>
-<tr><td class="lbl">Shutdown Delay (s)%s</td><td><input name="rdelay" type="number" min="0" max="86400" value="%s"></td></tr>
-<tr><td class="lbl">Start Delay (s)</td><td><input name="rstartdelay" type="number" min="0" max="86400" value="%s"></td></tr>
-<tr><td class="lbl">Order%s</td><td><input name="rorder" type="number" min="0" max="9999" value="%s"></td></tr>
-<tr><td class="lbl">Force Stop After (s)%s</td><td><input name="rforce" type="number" min="5" max="3600" value="%s" placeholder="global default"></td></tr>
+%s<input type="hidden" name="act" value="save_rule"><input type="hidden" name="rid" value="%s">%s
 </table><div style="margin-top:10px"><button class="btn">Save Guest Rule</button></div></form></details>""" % (
-        esc(title), csrf_input(d), esc(rid), esc(rule.get("name", "")),
-        _pve_check("renabled", rule.get("enabled", True)), endpoints,
-        esc(rule.get("node", "")),
-        " selected" if rule.get("kind", "qemu") == "qemu" else "",
-        " selected" if rule.get("kind") == "lxc" else "",
-        esc(rule.get("vmid", "")),
-        tip("Choose every UPS feeding this guest. With none selected, all configured feeds are used."),
-        _pve_feed_checkboxes(cfg, selected),
-        tip("ANY suits split loads; ALL suits redundant power supplies where every feed must fail"),
-        " selected" if rule.get("logic", "any") == "any" else "",
-        " selected" if rule.get("logic") == "all" else "",
-        _pve_check("rshutdown", rule.get("shutdown", True)),
-        _pve_check("rstartup", rule.get("startup", True)),
-        tip("Extra delay after the UPS trigger has armed; use ordering/delays for databases before applications"),
-        esc(rule.get("delay_s", 0)), esc(rule.get("start_delay_s", 0)),
-        tip("Lower numbers act first"), esc(rule.get("order", 100)),
-        tip("Blank uses the global force-stop setting"), "" if force is None else esc(force))
+        esc(title), csrf_input(d), esc(rid), "".join(rows))
 
 
-def _pve_guest_cache_html(d, cfg):
+def _pve_guest_cache_html(d, cfg, may):
+    """Cluster discovery table with one-click guest action assignment."""
+    if not cfg.get("endpoints"):
+        return '<p class="mut">Add a Proxmox cluster first, then use Discover to load its VM/LXC guests.</p>'
     cache = load_state().get(PVEPOWER_GUESTS_KEY, {})
-    if not isinstance(cache, dict) or not cache:
-        return ""
+    if not isinstance(cache, dict):
+        cache = {}
     chunks = []
     for ep in cfg.get("endpoints", []):
-        ent = cache.get(ep.get("id"))
-        if not ent:
+        epid = ep.get("id")
+        ent = cache.get(epid) or {}
+        guests = ent.get("guests") or []
+        title = ep.get("name") or epid
+        if not guests:
+            msg = "No guests discovered yet. Use Discover in the cluster table above."
+            chunks.append("<h4>%s</h4><p class='mut'>%s</p>" % (esc(title), esc(msg)))
             continue
         rows = []
-        for g in ent.get("guests", [])[:200]:
-            rows.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
-                        % (esc(g.get("node", "")), esc(g.get("kind", "")),
-                           esc(g.get("vmid", "")), esc(g.get("name", "")),
-                           esc(g.get("status", "")),
-                           "yes" if g.get("template") else ""))
+        for g in guests[:250]:
+            kind = "CT" if g.get("kind") == "lxc" else "VM"
+            target = "%s %s on %s" % (kind, g.get("vmid", "?"), g.get("node", "?"))
+            if g.get("name"):
+                target += " — " + str(g.get("name"))
+            status = str(g.get("status") or "unknown")
+            scls = "pill-ok" if status == "running" else ("pill-crit" if status == "stopped" else "pill-warn")
+            existing = _pve_rule_for_guest(cfg, epid, g.get("node", ""),
+                                           g.get("kind", ""), int(g.get("vmid") or 0))
+            if g.get("template"):
+                assignment = '<span class="mut">template — not automated</span>'
+            elif existing:
+                acts = []
+                if existing.get("shutdown"):
+                    acts.append("shutdown after %ss" % int(existing.get("delay_s") or 0))
+                if existing.get("startup"):
+                    acts.append("start after stable power + %ss" % int(existing.get("start_delay_s") or 0))
+                assignment = ('<a href="#rule-%s"><span class="pill pill-ok">configured</span></a> %s'
+                              % (esc(existing.get("id", "")),
+                                 esc("; ".join(acts) or "no power action")))
+            elif may:
+                hidden = {
+                    "qendpoint": epid, "qnode": g.get("node", ""),
+                    "qkind": g.get("kind", ""), "qvmid": g.get("vmid", ""),
+                    "qname": g.get("name", ""),
+                }
+                inputs = "".join('<input type="hidden" name="%s" value="%s">'
+                                 % (esc(k), esc(v)) for k, v in hidden.items())
+                assignment = (
+                    '<form method="post" action="/config/proxmox">%s'
+                    '<input type="hidden" name="act" value="quick_rule">%s'
+                    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+                    '<select name="qaction">'
+                    '<option value="protect">Shutdown on UPS trigger &rarr; start on restore</option>'
+                    '<option value="shutdown">Shutdown only</option></select>'
+                    '<select name="qlogic" title="Feed logic">'
+                    '<option value="any">ANY selected UPS</option>'
+                    '<option value="all">ALL selected UPS feeds</option></select>'
+                    '<span>%s</span><button class="btn">Assign</button></div></form>'
+                    % (csrf_input(d), inputs, _pve_quick_feed_boxes(cfg)))
+            else:
+                assignment = '<span class="mut">view only</span>'
+            rows.append("<tr><td>%s</td><td><span class='pill %s'>%s</span></td><td>%s</td></tr>"
+                        % (esc(target), scls, esc(status), assignment))
         when = time.strftime("%m/%d %H:%M", time.localtime(ent.get("ts", 0)))
-        chunks.append("""<details style="margin-top:8px"><summary><b>Discovered guests on %s</b> (%s)</summary>
-<table class="ev"><tr><th>Node</th><th>Type</th><th>VMID</th><th>Name</th><th>Status</th><th>Template</th></tr>%s</table>
-<p class="note">Use these node/type/VMID values in a guest rule. Templates should not be automated.</p></details>""" % (
-            esc(ep.get("name") or ep.get("id")), esc(when), "".join(rows)))
+        chunks.append("""<h4>%s</h4>
+<p class="note">Discovered %s · assign a power action directly, or use the custom rule form below for delays/order/force-stop overrides.</p>
+<table class="ev"><tr><th>Guest</th><th>Status</th><th>UPS Power Assignment</th></tr>%s</table>"""
+                      % (esc(title), esc(when), "".join(rows)))
     return "".join(chunks)
 
 
@@ -1294,7 +1495,7 @@ def pg_proxmox(d, msg: "str | tuple" = ""):
             erows.append("<tr><td colspan='5' style='padding-top:0'>%s</td></tr>" %
                          _pve_endpoint_form(d, cfg, ep))
     endpoints_html = ("<table class='ev'><tr><th>Name</th><th>API URL</th><th>Token</th><th>Verify TLS</th><th>Actions</th></tr>%s</table>"
-                      % "".join(erows)) if erows else "<p class='mut'>No Proxmox endpoints configured.</p>"
+                      % "".join(erows)) if erows else "<p class='mut'>No Proxmox clusters configured.</p>"
     if may:
         endpoints_html += _pve_endpoint_form(d, cfg)
 
@@ -1347,14 +1548,19 @@ def pg_proxmox(d, msg: "str | tuple" = ""):
                     _pve_small_post(d, "del_rule", {"rid": rule["id"]}, "Remove", "dan",
                                     "Remove this guest rule?"))
         feeds = ",".join(rule.get("feeds") or ["*"]) + "/" + rule.get("logic", "any")
-        rrows.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-            esc(rule.get("name") or rule.get("id")),
+        trigger_txt = ("shutdown after %ss" % int(rule.get("delay_s") or 0)
+                       if rule.get("shutdown") else "—")
+        restore_txt = ("start after stable power + %ss" % int(rule.get("start_delay_s") or 0)
+                       if rule.get("startup") else "—")
+        rrows.append("<tr id='rule-%s'><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            esc(rule.get("id", "")), esc(rule.get("name") or rule.get("id")),
             "yes" if rule.get("enabled") else "no",
-            esc(target), esc(feeds), esc("; ".join(state)), acts))
+            esc(target), esc(feeds), esc(trigger_txt), esc(restore_txt),
+            esc("; ".join(state)), acts))
         if may:
-            rrows.append("<tr><td colspan='6' style='padding-top:0'>%s</td></tr>" %
+            rrows.append("<tr><td colspan='8' style='padding-top:0'>%s</td></tr>" %
                          _pve_rule_form(d, cfg, rule))
-    rules_html = ("<table class='ev'><tr><th>Rule</th><th>Enabled</th><th>Guest</th><th>Feeds/Logic</th><th>Automation State</th><th>Actions</th></tr>%s</table>"
+    rules_html = ("<table class='ev'><tr><th>Rule</th><th>Enabled</th><th>Guest</th><th>Feeds/Logic</th><th>On UPS Trigger</th><th>On Power Restored</th><th>Automation State</th><th>Actions</th></tr>%s</table>"
                   % "".join(rrows)) if rrows else "<p class='mut'>No guest power rules configured.</p>"
     if may:
         rules_html += _pve_rule_form(d, cfg)
@@ -1400,14 +1606,15 @@ pveum user token add ups@pve shutdown --privsep 0</pre>
 <p class="note">Copy the token secret when Proxmox prints it; it is shown only once.
 Use one API URL per node where possible. This feature controls guests directly and does not shut down the Proxmox host itself.</p></details>"""
 
+    assignments_html = _pve_guest_cache_html(d, cfg, may)
     return """<h1 class="page">Proxmox Power</h1>%s
 <div class="card"><h3>Automation Status</h3><div class="pad">
 <p>%s</p>%s
 <p class="note">Shutdown triggers are evaluated only while a feed is on battery. Losing contact with a UPS is an alarm, never by itself a shutdown trigger. Automatic starts are limited to guests this automation shut down.</p>
 </div></div>
-<div class="card"><h3>Trigger & Recovery Settings</h3><div class="pad">%s</div></div>
-<div class="card"><h3>Proxmox Endpoints</h3><div class="pad">%s%s</div></div>
-<div class="card"><h3>UPS Feeds</h3><div class="pad">%s</div></div>
-<div class="card"><h3>VM/LXC Power Rules</h3><div class="pad">%s%s</div></div>""" % (
-        m, "".join(status_bits), feed_table, general, endpoints_html, token_help,
-        sources_html, rules_html, _pve_guest_cache_html(d, cfg))
+<div class="card"><h3>1. Proxmox Clusters</h3><div class="pad">%s%s</div></div>
+<div class="card"><h3>2. UPS Feeds</h3><div class="pad">%s</div></div>
+<div class="card"><h3>3. Assign VM/LXC Power Actions</h3><div class="pad"><p class="note">Choose which discovered guests shut down when the UPS trigger conditions in step 4 are met. The protect action also powers the guest back on after mains power has remained stable.</p>%s<h4>Configured Power Rules</h4>%s</div></div>
+<div class="card"><h3>4. Trigger &amp; Recovery Settings</h3><div class="pad">%s</div></div>""" % (
+        m, "".join(status_bits), feed_table, endpoints_html, token_help,
+        sources_html, assignments_html, rules_html, general)

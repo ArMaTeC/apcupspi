@@ -8,6 +8,7 @@ globals — identical semantics to the former single file."""
 # ruff: noqa: BLE001, S110, UP031
 # pyright: reportUndefinedVariable=false
 import itertools
+from typing import Any
 
 
 def pg_help(d, slug):
@@ -165,7 +166,7 @@ def pg_data():
 <script>%s</script>""" % (ecard, total, _asset("datalog.js"))
 
 
-_stats_cache = {"key": None, "val": None}
+_stats_cache: dict[str, Any] = {"key": None, "val": None}
 
 
 def stats_series(win_h):
@@ -914,7 +915,7 @@ def events_txt():
     return "\n".join(lines) + "\n"
 
 
-_energy_cache = {"key": None, "val": None}
+_energy_cache: dict[str, Any] = {"key": None, "val": None}
 
 
 def energy_stats():

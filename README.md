@@ -242,6 +242,8 @@ from PVE-UPS, adapted for guest automation:
 - trigger on elapsed on-battery time, remaining runtime, charge percentage or
   the UPS low-battery/depleted flag — only while a feed is genuinely on
   battery;
+- discover cluster VM/LXC guests into an assignment table and protect them
+  without typing node/type/VMID manually;
 - use per-rule **ANY** or **ALL** feed logic (useful for redundant power
   supplies), ordering, shutdown/start delays and an optional force-stop
   timeout enforced by Proxmox;
@@ -261,7 +263,10 @@ pveum user token add ups@pve shutdown --privsep 0
 ```
 
 The endpoint **Test** button checks connectivity and privileges; **Discover**
-lists VM/LXC node, type and VMID for accurate rules. Manual Start/Shutdown
+loads the cluster's VM/LXC guests into the assignment table. Choose
+**Shutdown on UPS trigger → start on restore** for normal protection, or
+**Shutdown only** when a guest must stay off after an outage. The custom rule
+form adds delays, ordering and force-stop overrides. Manual Start/Shutdown
 buttons are real actions even while automation is in dry-run. This feature
 controls guests directly; it does **not** power off the Proxmox host itself.
 

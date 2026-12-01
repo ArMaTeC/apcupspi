@@ -19,7 +19,7 @@ granted the <i>Proxmox Power</i> capability.</p>
   stability period.</li>
 </ul>
 
-<h4>Proxmox endpoint</h4>
+<h4>1. Add the Proxmox cluster</h4>
 <p>Create a dedicated least-privilege token on the Proxmox cluster:</p>
 <pre style="white-space:pre-wrap;background:var(--surface2);padding:10px;border-radius:6px">pveum user add ups@pve
 pveum role add UpsPower -privs "VM.Audit VM.PowerMgmt"
@@ -34,17 +34,31 @@ pveum user token add ups@pve shutdown --privsep 0</pre>
  <tr><td>Verify TLS</td><td>Enable after installing a trusted certificate on
   Proxmox. Proxmox's default certificate is self-signed.</td></tr>
  <tr><td>Test / Discover</td><td>Test checks connectivity and privileges.
-  Discover lists guests from <code>/cluster/resources</code> so node, type
-  and VMID can be copied accurately into rules.</td></tr>
+  Discover loads every VM/LXC visible through <code>/cluster/resources</code>
+  into the assignment table — no manual node/type/VMID typing is needed.</td></tr>
 </table>
 
-<h4>UPS feeds</h4>
+<h4>2. UPS feeds</h4>
 <p>The directly attached UPS is always feed <code>local</code>. Additional
 read-only NUT feeds can point at another NMC Pi, a NAS, or any reachable
 <code>upsd</code>. Remote feeds need only permission to read variables; do not
 use a write-capable upsmon account.</p>
 
-<h4>Guest rules</h4>
+<h4>3. Assign guest power actions</h4>
+<p>The assignment table lists discovered guests with their live power state.
+For each guest choose:</p>
+<ul>
+ <li><b>Shutdown on UPS trigger → start on restore</b> — the normal protected
+  mode. The guest shuts down when the trigger conditions are met and powers
+  back on after mains has remained stable.</li>
+ <li><b>Shutdown only</b> — the guest is protected against battery exhaustion
+  but is not started automatically.</li>
+</ul>
+<p>Choose every UPS feed powering the guest. <b>ANY</b> is appropriate for a
+single feed or split non-redundant loads; <b>ALL</b> is appropriate for
+redundant power supplies where every feed must be in a shutdown condition.
+The custom rule form exposes the discovered-guest picker plus delay, order
+and force-stop overrides.</p>
 <table>
  <tr><th>Field</th><th>Purpose</th></tr>
  <tr><td>Guest</td><td>Node, type (<code>qemu</code> VM or <code>lxc</code>
@@ -54,9 +68,8 @@ use a write-capable upsmon account.</p>
  <tr><td>Feed logic</td><td><b>ANY</b> suits a guest powered from one UPS or
   split non-redundant loads. <b>ALL</b> suits redundant power supplies where
   every feed must be in a shutdown condition before action.</td></tr>
- <tr><td>Order</td><td>Lower numbers act first. Use ordering and delays for
-  dependency-aware sequences, for example databases before application
-  servers during shutdown and the reverse during startup.</td></tr>
+ <tr><td>Order</td><td>Lower numbers are evaluated and launched first. Use
+  ordering together with delays for dependency-aware sequences.</td></tr>
  <tr><td>Shutdown delay</td><td>Extra per-rule delay after a trigger has
   armed.</td></tr>
  <tr><td>Start delay</td><td>Extra delay after stable mains has been
@@ -66,7 +79,7 @@ use a write-capable upsmon account.</p>
   uses the global default.</td></tr>
 </table>
 
-<h4>Trigger and recovery settings</h4>
+<h4>4. Trigger and recovery settings</h4>
 <ul>
  <li><b>On battery longer than:</b> conservative time-based trigger; a
   shutdown decision survives short flickers.</li>

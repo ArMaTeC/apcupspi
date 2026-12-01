@@ -679,7 +679,8 @@ def test_code_split_parts():
                "pg_events", "pg_data", "pg_about", "pg_network",
                "pg_nut", "pg_host", "pg_help", "pg_404",
                "do_config", "do_users", "do_roles", "do_notify_config",
-               "do_update_apply", "do_wifi", "do_control", "do_test"):
+               "do_update_apply", "do_wifi", "do_control", "do_test",
+               "pg_proxmox", "do_proxmox"):
         assert callable(getattr(web, fn)), fn
 
 
@@ -1064,9 +1065,65 @@ def test_proxmox_capability_and_page_render(monkeypatch):
                                  "rules": {}})
     h = web.pg_proxmox({"__role": "admin", "__csrf": "x"}, "")
     assert "Proxmox Power" in h and "DRY RUN" not in h
-    assert "VM/LXC Power Rules" in h and "pve1" in h
+    assert "1. Proxmox Clusters" in h
+    assert "3. Assign VM/LXC Power Actions" in h
+    assert "On UPS Trigger" in h and "On Power Restored" in h and "pve1" in h
     ro = web.pg_proxmox({"__role": "readonly", "__csrf": "x"}, "")
     assert "cannot change Proxmox power automation" in ro
+
+
+def test_pve_discovered_guest_selection_and_quick_rule(monkeypatch):
+    cfg = _pve_test_cfg()
+    # A discovered guest selection supplies endpoint/node/type/VMID even when
+    # the manual advanced fields are empty.
+    c, err = web._pve_save_rule(cfg, {
+        "rid": [""], "rname": ["database"], "renabled": ["1"],
+        "rguest": ["pve|pve1|lxc|101"], "feeds": ["local"],
+        "rlogic": ["any"], "rshutdown": ["1"], "rstartup": ["1"],
+        "rdelay": ["0"], "rstartdelay": ["5"], "rorder": ["100"],
+        "rforce": [""]})
+    assert err == ""
+    assert c["rules"][0]["endpoint"] == "pve"
+    assert c["rules"][0]["node"] == "pve1"
+    assert c["rules"][0]["kind"] == "lxc"
+    assert c["rules"][0]["vmid"] == 101
+
+    # Quick assignment creates the default protect rule: shutdown on the UPS
+    # trigger and start again after stable mains returns.
+    c2, err = web._pve_quick_rule(cfg, {
+        "qendpoint": ["pve"], "qnode": ["pve1"], "qkind": ["qemu"],
+        "qvmid": ["100"], "qname": ["database"], "qaction": ["protect"],
+        "qlogic": ["all"], "qfeeds": ["local"]})
+    assert err == ""
+    rule = c2["rules"][0]
+    assert rule["shutdown"] and rule["startup"]
+    assert rule["logic"] == "all" and rule["feeds"] == ["local"]
+    # shutdown-only quick assignment disables the restore action.
+    c3, err = web._pve_quick_rule(cfg, {
+        "qendpoint": ["pve"], "qnode": ["pve1"], "qkind": ["qemu"],
+        "qvmid": ["100"], "qname": ["database"], "qaction": ["shutdown"],
+        "qlogic": ["any"], "qfeeds": ["local"]})
+    assert err == "" and not c3["rules"][0]["startup"]
+    # the same target cannot be configured twice.
+    dupe = web._pve_quick_rule(c2, {
+        "qendpoint": ["pve"], "qnode": ["pve1"], "qkind": ["qemu"],
+        "qvmid": ["100"], "qaction": ["protect"]})[1]
+    assert "already exists" in dupe
+
+
+def test_pve_quick_assignment_render(monkeypatch):
+    cfg = _pve_test_cfg()
+    store = _patch_pvepower_state(monkeypatch, cfg)
+    store[web.PVEPOWER_GUESTS_KEY] = {"pve": {"ts": 1000, "guests": [
+        {"vmid": 100, "node": "pve1", "kind": "qemu", "name": "database",
+         "status": "running", "template": False}]}}
+    monkeypatch.setattr(web, "pvepower_cfg", lambda: cfg)
+    monkeypatch.setattr(web, "pvepower_state",
+                        lambda: {"feeds": {}, "rules": {}})
+    h = web.pg_proxmox({"__role": "admin", "__csrf": "x"}, "")
+    assert "database" in h and 'name="qaction"' in h
+    assert "Shutdown on UPS trigger" in h and "start on restore" in h
+    assert 'value="pve|pve1|qemu|100"' in h
 
 
 def test_pve_stale_pending_retries_and_dry_run_rearms(monkeypatch):
