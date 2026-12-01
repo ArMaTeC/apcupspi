@@ -317,6 +317,28 @@ def support_bundle():
     def sanitize(txt):
         return secret_re.sub(r"\1 <redacted>", txt)
 
+    def sanitize_json(txt):
+        """Redact secret-looking keys recursively in JSON state.
+
+        state.json is one packed line and now carries nested Proxmox/NUT
+        credentials, so the line-oriented regex above cannot protect it.
+        """
+        try:
+            obj = json.loads(txt)
+        except Exception:
+            return sanitize(txt)
+        secret_word = re.compile(r"pass|secret|token|key|community|private",
+                                 re.I)
+
+        def scrub(x):
+            if isinstance(x, dict):
+                return {k: ("<redacted>" if secret_word.search(str(k))
+                            else scrub(v)) for k, v in x.items()}
+            if isinstance(x, list):
+                return [scrub(v) for v in x]
+            return x
+        return json.dumps(scrub(obj), indent=2, sort_keys=True)
+
     def put(tf, name, data):
         b = data.encode("utf-8", "replace")
         ti = tarfile.TarInfo(name)
@@ -345,7 +367,9 @@ def support_bundle():
                          (EVENTS_FILE, "events.json")):
             try:
                 with open(src) as f:
-                    put(tf, arc, sanitize(f.read()))
+                    txt = f.read()
+                put(tf, arc,
+                    sanitize_json(txt) if arc == "state.json" else sanitize(txt))
             except OSError:
                 pass
         try:

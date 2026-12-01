@@ -22,8 +22,8 @@ management card presence — for the price of a Pi.*
 
 **Contents** · [What is this?](#-what-is-this) · [Features](#-features) ·
 [Screenshots](#-screenshots) · [Install](#-install) ·
-[Wizard](#-configuration-wizard) · [Alerts](#-alerts) ·
-[API](#-api--integration) · [Security](#-security) · [FAQ](#-faq)
+[Wizard](#-configuration-wizard) · [Proxmox](#-proxmox-power-automation) ·
+[Alerts](#-alerts) · [API](#-api--integration) · [Security](#-security) · [FAQ](#-faq)
 
 ## ⚡ What is this?
 
@@ -66,10 +66,11 @@ flowchart LR
 | 🏭 **Modbus TCP** | BMS-facing server on `:502` — discrete inputs for status flags, input registers for live readings, optional write access for UPS commands ([register map](docs/modbus-registers.md)) |
 | � **MQTT Telemetry** | Periodic JSON publish of the key UPS readings to a broker (`<topic>/state`) for Home Assistant / Node-RED — TLS, auth and a test-publish button |
 | ⏱️ **Scheduling** | Weekly self-test and scheduled UPS power-off (`shutdown.return`/`stayoff`) from the Diagnostics page |
+| 🖥️ **Proxmox Power** | Link the local UPS and remote read-only NUT feeds to ordered VM/LXC shutdown and power restoration rules — dry-run first, AND/OR feed logic, per-rule delays, force-stop timeout and least-privilege API tokens |
 | 🧰 **Support Bundle** | One-click `support.tgz` download — sanitized config, events, service states and recent journals, secrets redacted |
-| �👥 **User Roles** | 4 account groups (admin / device / network / readonly) on a dedicated **User Access** page with a configurable **permissions matrix** — 6 capabilities (UPS, control, notifications, network, accounts, system) assignable per role, plus **RADIUS** fallback auth |
+| �👥 **User Roles** | 4 account groups (admin / device / network / readonly) on a dedicated **User Access** page with a configurable **permissions matrix** — 7 capabilities (UPS, control, notifications, network, accounts, Proxmox power, system) assignable per role, plus **RADIUS** fallback auth |
 | 🛡️ **Network Security** | nftables firewall + wired **802.1X** (EAPoL) configured from the UI, optional chrooted **FTP server**, secure-boot status reporting |
-| ❓ **In-App Help** | Full built-in documentation (16 topics — every page, roles, API, glossary, troubleshooting) plus `?` tooltips on form fields |
+| ❓ **In-App Help** | Full built-in documentation (17 topics — every page, roles, API, glossary, troubleshooting) plus `?` tooltips on form fields |
 
 ## 📸 Screenshots
 
@@ -230,6 +231,40 @@ the private key out of the repo and store it as the
 a signature every update verifies with `openssl`. A bad signature
 always fails the update; no pubkey shipped = signature checks skipped.
 
+## 🖥️ Proxmox power automation
+
+**Configuration → Proxmox** turns UPS state into ordered Proxmox VM/LXC power
+actions without SSH or host agents. It borrows the fail-safe appliance model
+from PVE-UPS, adapted for guest automation:
+
+- monitor the directly attached UPS as feed `local`, plus optional read-only
+  NUT feeds on other servers/NAS units;
+- trigger on elapsed on-battery time, remaining runtime, charge percentage or
+  the UPS low-battery/depleted flag — only while a feed is genuinely on
+  battery;
+- use per-rule **ANY** or **ALL** feed logic (useful for redundant power
+  supplies), ordering, shutdown/start delays and an optional force-stop
+  timeout enforced by Proxmox;
+- keep episode state across service restarts, bound action retries, and only
+  start guests that this automation actually shut down after mains has been
+  stable for the configured period;
+- default to **dry run**, which logs both the shutdown and recovery actions
+  it would take while sending nothing to Proxmox.
+
+Create the least-privilege token on Proxmox once, then save it in the UI:
+
+```bash
+pveum user add ups@pve
+pveum role add UpsPower -privs "VM.Audit VM.PowerMgmt"
+pveum acl modify /vms -user ups@pve -role UpsPower
+pveum user token add ups@pve shutdown --privsep 0
+```
+
+The endpoint **Test** button checks connectivity and privileges; **Discover**
+lists VM/LXC node, type and VMID for accurate rules. Manual Start/Shutdown
+buttons are real actions even while automation is in dry-run. This feature
+controls guests directly; it does **not** power off the Proxmox host itself.
+
 ## 🔔 Alerts
 
 UPS events — power loss/restore, low battery, overload, comms loss,
@@ -280,6 +315,10 @@ session needed, changes apply without a restart).
   updater refuse unsigned or tampered payloads entirely
 - The API bearer token is read-only — it can query `/metrics` and
   `/api/v1/*` but can't change anything or log in to the UI
+- Proxmox automation needs only `VM.Audit` + `VM.PowerMgmt` on `/vms`; use a
+  dedicated token, keep the UI/firewall restricted to the management LAN, and
+  prefer TLS verification once the Proxmox node has a trusted certificate.
+  Support bundles recursively redact stored token secrets and NUT passwords
 - **Roles**: `[users]` accounts in `nmc.conf` carry a role —
   `admin` (full), `device` (UPS ops only), `network` (network config),
   `readonly` (view only). Managed from *Configuration → System → User

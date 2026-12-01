@@ -666,6 +666,8 @@ ROLE_CAPS = {
                   "/config/dot1x", "/config/wifi", "/config/datalog")),
     "accounts": ("Accounts & RADIUS",
                  ("/config/users", "/config/radius", "/config/roles")),
+    "proxmox":  ("Proxmox Power",
+                 ("/config/proxmox",)),
     "system":   ("System & Updates",
                  ("/config/sessions", "/config/backup", "/config/restore",
                   "/config/support", "/log/clear", "/about/update/",
@@ -1677,6 +1679,7 @@ def status_poller():
             if "OB" in ts and "OB" not in prev:
                 save_state({"last_transfer": time.strftime("%m/%d/%Y %H:%M:%S")})
         _ob_since(d, ok)
+        _pvepower_poll(d, ok)
         _auto_unmute_beeper(d, ok)
         prev = ts
         time.sleep(10)
@@ -2066,7 +2069,8 @@ NAV = [
      [("UPS Control", "/control/ups"),
       ("Outlet Groups", "/control/outlets")]),
     ("Configuration", "/config/ups", "config",
-     [("UPS", "/config/ups"), ("System", "/config/system")]),
+     [("UPS", "/config/ups"), ("Proxmox", "/config/proxmox"),
+      ("System", "/config/system")]),
     ("Users", "/config/users", "users",
      [("User Access", "/config/users")]),
     ("Tests", "/test/diag", "tests", [("Diagnostics", "/test/diag")]),
@@ -2089,6 +2093,7 @@ HELP_TOPICS = [
     ("control", "UPS Control & Outlets", "Safe shutdown, beeper, outlet groups"),
     ("tests", "Diagnostics & Scheduling", "Self-test, calibration, schedules"),
     ("config-ups", "Configuration: UPS", "Thresholds and identity settings"),
+    ("config-proxmox", "Configuration: Proxmox", "UPS-linked VM/LXC power automation"),
     ("config-notify", "Configuration: Notifications", "Every channel, routing matrix"),
     ("config-system", "Configuration: System", "Users, RADIUS, services, firewall, WiFi"),
     ("security", "Security & Backup", "Passwords, sessions, backup/restore"),
@@ -2175,7 +2180,8 @@ _WIDE_PATHS = frozenset((
 
 # Pages that want the wider column but a SINGLE column of cards — the
 # card grid would leave big tables half-width.
-_FLAT_PATHS = frozenset(("/log/event", "/log/data", "/help"))
+_FLAT_PATHS = frozenset(("/log/event", "/log/data", "/help",
+                         "/config/proxmox"))
 
 
 def page(title, body, d, path="", section="", leaf="",
@@ -2679,6 +2685,16 @@ class H(BaseHTTPRequestHandler):
                     msg = ("msg-err", q.get("why", ["Save failed"])[0])
                 b = pg_config(d, msg, self._token() or "")
                 section, leaf = "Configuration", "UPS"
+            elif p == "/config/proxmox":
+                q = parse_qs(urlparse(self.path).query)
+                msg = ""
+                if q.get("r", [""])[0] == "ok":
+                    msg = ("msg-ok", q.get("why", [""])[0]
+                           or "Configuration saved.")
+                elif q.get("r", [""])[0] == "err":
+                    msg = ("msg-err", q.get("why", ["Save failed"])[0])
+                b = pg_proxmox(d, msg)
+                section, leaf = "Configuration", "Proxmox"
             elif p == "/config/system":
                 q = parse_qs(urlparse(self.path).query)
                 msg = ""
@@ -2912,6 +2928,15 @@ class H(BaseHTTPRequestHandler):
             if res[0] == "msg-ok":
                 return self._redir("/config/ups?r=ok")
             return self._redir("/config/ups?r=err&why=" + quote(res[1]))
+        if p == "/config/proxmox":
+            try:
+                res = do_proxmox(f)
+            except Exception:
+                traceback.print_exc()
+                res = ("msg-err", "Save failed")
+            if res[0] == "msg-ok":
+                return self._redir("/config/proxmox?r=ok&why=" + quote(res[1]))
+            return self._redir("/config/proxmox?r=err&why=" + quote(res[1]))
         if p == "/config/notify":
             try:
                 res = do_notify_config(f)
@@ -3109,7 +3134,8 @@ def main():
 # exec()ing them into this module's namespace keeps the former single-
 # file semantics: shared globals, and tests monkeypatch one module.
 _PARTS = ("nmc_pg_status.py", "nmc_pg_config.py", "nmc_pg_misc.py",
-          "nmc_act_ups.py", "nmc_act_update.py", "nmc_act_conf.py")
+          "nmc_proxmox.py", "nmc_act_ups.py", "nmc_act_update.py",
+          "nmc_act_conf.py")
 
 
 def _load_parts():

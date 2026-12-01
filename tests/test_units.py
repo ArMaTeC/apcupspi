@@ -6,9 +6,11 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import struct
 import subprocess
 import tarfile
+import threading
 import time
 from typing import Any
 
@@ -593,7 +595,14 @@ def test_support_bundle(tmp_path, monkeypatch):
     conf = tmp_path / "nmc.conf"
     conf.write_text("[web]\napi_token = secret123\n"
                     "[mqtt]\npassword = hunter2\nhost = m.local\n")
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"cfg": {"pvepower_cfg": {
+        "endpoints": [{"token_secret": "pve-secret"}],
+        "sources": [{"password": "nut-secret"}]}}}))
+    missing = tmp_path / "missing-events.json"
     monkeypatch.setattr(web, "CONF", str(conf))
+    monkeypatch.setattr(web, "STATE_FILE", str(state))
+    monkeypatch.setattr(web, "EVENTS_FILE", str(missing))
     data = web.support_bundle()
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
         names = tf.getnames()
@@ -601,8 +610,14 @@ def test_support_bundle(tmp_path, monkeypatch):
         f = tf.extractfile("nmc.conf")
         assert f is not None
         c = f.read().decode()
+        f = tf.extractfile("state.json")
+        assert f is not None
+        sj = f.read().decode()
     assert "secret123" not in c and "hunter2" not in c
     assert "<redacted>" in c and "host = m.local" in c
+    assert "pve-secret" not in sj and "nut-secret" not in sj
+    assert '"token_secret": "<redacted>"' in sj
+    assert '"password": "<redacted>"' in sj
 
 
 def test_wifi_scan_parse():
@@ -800,3 +815,284 @@ def test_battery_date_format(monkeypatch):
                                "battery.date.maintenance": "2031-04-22"})
     assert "10/22/2026" in frags["stTop"]
     assert "04/22/2031" in frags["stTop"]
+
+
+def test_pve_remote_nut_protocol():
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def server():
+        conn, _ = srv.accept()
+        with conn:
+            f = conn.makefile("rw", encoding="utf-8", newline="\n")
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                line = line.rstrip("\n")
+                if line.startswith(("USERNAME ", "PASSWORD ")):
+                    f.write("OK\n")
+                elif line == "LIST VAR rackups":
+                    f.write("BEGIN LIST VAR rackups\n")
+                    f.write('VAR rackups ups.status "OL CHRG"\n')
+                    f.write('VAR rackups battery.charge "98"\n')
+                    f.write("END LIST VAR rackups\n")
+                else:
+                    f.write("ERR UNKNOWN-COMMAND\n")
+                f.flush()
+        srv.close()
+
+    t = threading.Thread(target=server, daemon=True)
+    t.start()
+    vars_ = web._nut_read_vars("127.0.0.1", port, "rackups",
+                               "reader", "pw", timeout=3)
+    t.join(3)
+    assert vars_["ups.status"] == "OL CHRG"
+    assert vars_["battery.charge"] == "98"
+
+
+# ------------------------------------------------------------ Proxmox power
+def _pve_test_cfg(**kw):
+    c = dict(web.PVEPOWER_DEFAULTS)
+    c.update({
+        "enabled": True,
+        "dry_run": False,
+        "on_battery_s": 10,
+        "runtime_below_s": None,
+        "charge_below_pct": None,
+        "low_battery": False,
+        "continue_on_comms": True,
+        "restore_stable_s": 5,
+        "force_stop_after_s": 30,
+        "endpoints": [{"id": "pve", "name": "PVE", "api_url": "https://pve:8006",
+                       "token_id": "ups@pve!shutdown", "token_secret": "secret"}],
+        "sources": [],
+        "rules": [],
+    })
+    c.update(kw)
+    return c
+
+
+def _pve_rule(**kw):
+    r = {"id": "r1", "name": "db", "enabled": True, "endpoint": "pve",
+         "node": "pve1", "kind": "qemu", "vmid": 100, "feeds": ["local"],
+         "logic": "any", "shutdown": True, "startup": True, "delay_s": 2,
+         "start_delay_s": 3, "order": 1, "force_stop_after_s": None}
+    r.update(kw)
+    return r
+
+
+def _patch_pvepower_state(monkeypatch, cfg=None):
+    store = {"cfg": {}, "pvepower": {"feeds": {}, "rules": {}}}
+    if cfg is not None:
+        store["cfg"]["pvepower_cfg"] = cfg
+    monkeypatch.setattr(web, "load_state", lambda: store)
+    monkeypatch.setattr(web, "cfg_get",
+                        lambda k, d=None: store["cfg"].get(k, d))
+    monkeypatch.setattr(web, "cfg_set",
+                        lambda k, v: store["cfg"].__setitem__(k, v))
+    monkeypatch.setattr(web, "save_state", lambda d: store.update(d))
+    monkeypatch.setattr(web, "log_event", lambda *a, **k: None)
+    return store
+
+
+def test_pve_feed_state_fail_safe():
+    f = web._pve_update_feed({}, {"ups.status": "OB", "battery.charge": "90"},
+                             True, "", "local", 1000)
+    assert f["on_battery"] and f["on_since"] == 1000
+    # continuous outage keeps the original start time
+    f = web._pve_update_feed(f, {"ups.status": "OB"}, True, "", "local", 1005)
+    assert f["on_since"] == 1000
+    # losing contact does not erase or fabricate an outage
+    f = web._pve_update_feed(f, {}, False, "timeout", "local", 1010)
+    assert f["on_battery"] and f["on_since"] == 1000
+    assert not f["reachable"] and f["error"] == "timeout"
+    blind = web._pve_update_feed({}, {}, False, "timeout", "local", 1000)
+    assert not blind.get("on_battery") and not blind.get("reachable")
+    # mains_since is the start of one continuous stable-on-mains period
+    f = web._pve_update_feed(f, {"ups.status": "OL"}, True, "", "local", 1020)
+    assert not f["on_battery"] and f["mains_since"] == 1020
+    f = web._pve_update_feed(f, {"ups.status": "OL"}, True, "", "local", 1029)
+    assert f["mains_since"] == 1020
+    # a status without OL/OB is unusable rather than evidence of mains power
+    bad = web._pve_update_feed({}, {"ups.status": "CAL"}, True, "", "local", 1)
+    assert not bad["reachable"] and "neither OL nor OB" in bad["error"]
+
+
+def test_pve_trigger_conditions_and_comms_loss():
+    cfg = _pve_test_cfg(charge_below_pct=30, runtime_below_s=600,
+                        on_battery_s=10, low_battery=True)
+    feed = {"reachable": True, "on_battery": True, "on_since": 1000,
+            "charge": 80, "runtime": 1200, "low_battery": False}
+    assert web.pve_feed_trigger_reason(feed, cfg, 1005) is None
+    assert "on battery" in web.pve_feed_trigger_reason(feed, cfg, 1011)
+    feed["charge"] = 30
+    assert "charge" in web.pve_feed_trigger_reason(feed, cfg, 1005)
+    feed.update(charge=80, runtime=600)
+    assert "runtime" in web.pve_feed_trigger_reason(feed, cfg, 1005)
+    feed.update(runtime=1200, low_battery=True)
+    assert "low" in web.pve_feed_trigger_reason(feed, cfg, 1005)
+    # charge/runtime/low-battery are battery-only conditions
+    feed["on_battery"] = False
+    assert web.pve_feed_trigger_reason(feed, cfg, 1005) is None
+    # a confirmed outage countdown can continue while communication is lost
+    feed = {"reachable": False, "on_battery": True, "on_since": 1000}
+    assert "contact lost" in web.pve_feed_trigger_reason(feed, cfg, 1011)
+    cfg["continue_on_comms"] = False
+    assert web.pve_feed_trigger_reason(feed, cfg, 1011) is None
+    # but an already latched trigger remains latched while blind
+    feed["latched_reason"] = "UPS reports low/depleted battery"
+    assert web.pve_feed_trigger_reason(feed, cfg, 1011) == \
+        "UPS reports low/depleted battery"
+
+
+def test_pve_rule_feed_logic():
+    cfg = _pve_test_cfg()
+    feeds = {
+        "local": {"reachable": True, "on_battery": True, "on_since": 1000,
+                  "charge": 100, "runtime": 3600},
+        "rack2": {"reachable": True, "on_battery": True, "on_since": 1000,
+                  "charge": 100, "runtime": 3600},
+    }
+    r = _pve_rule(feeds=["local", "rack2"], logic="any")
+    trig, reason = web.pve_rule_trigger(r, feeds, cfg, 1011)
+    assert trig and "local:" in reason
+    r["logic"] = "all"
+    assert web.pve_rule_trigger(r, feeds, cfg, 1011)[0]
+    feeds["rack2"]["on_battery"] = False
+    assert not web.pve_rule_trigger(r, feeds, cfg, 1011)[0]
+    r["logic"] = "any"
+    assert web.pve_rule_trigger(r, feeds, cfg, 1011)[0]
+
+
+def test_pve_evaluate_shutdown_then_start(monkeypatch):
+    cfg = _pve_test_cfg(rules=[_pve_rule()])
+    store = _patch_pvepower_state(monkeypatch, cfg)
+    launched = []
+    monkeypatch.setattr(web, "_pvepower_launch",
+                        lambda c, r, a, reason="": launched.append((r["id"], a)))
+    feeds = {"local": {"reachable": True, "on_battery": True, "on_since": 1001,
+                       "charge": 100, "runtime": 3600}}
+    web._pvepower_evaluate(cfg, feeds, 1002)
+    web._pvepower_evaluate(cfg, feeds, 1014)
+    assert launched == []                       # trigger arms, rule delay runs
+    web._pvepower_evaluate(cfg, feeds, 1016)
+    assert launched == [("r1", "shutdown")]
+    rs = store["pvepower"]["rules"]["r1"]
+    assert rs["shutdown_state"] == "pending" and rs["shutdown_attempts"] == 1
+
+    # Simulate the worker result, then stable mains. The start delay is counted
+    # from the first poll where stable mains is confirmed.
+    web._pvepower_rule_state("r1", {"shutdown_state": "sent", "stopped_by_us": True})
+    feeds = {"local": {"reachable": True, "on_battery": False, "mains_since": 1020,
+                       "charge": 100, "runtime": 3600}}
+    web._pvepower_evaluate(cfg, feeds, 1026)
+    assert launched == [("r1", "shutdown")]
+    web._pvepower_evaluate(cfg, feeds, 1029)
+    assert launched == [("r1", "shutdown"), ("r1", "start")]
+    rs = store["pvepower"]["rules"]["r1"]
+    assert rs["start_state"] == "pending" and rs["start_attempts"] == 1
+
+
+def test_pve_evaluate_dry_run_and_no_blind_start(monkeypatch):
+    cfg = _pve_test_cfg(dry_run=True, rules=[_pve_rule(delay_s=0, start_delay_s=0)])
+    store = _patch_pvepower_state(monkeypatch, cfg)
+    launched = []
+    monkeypatch.setattr(web, "_pvepower_launch",
+                        lambda c, r, a, reason="": launched.append((r["id"], a)))
+    feeds = {"local": {"reachable": True, "on_battery": True, "on_since": 990,
+                       "charge": 100, "runtime": 3600}}
+    web._pvepower_evaluate(cfg, feeds, 1001)
+    rs = store["pvepower"]["rules"]["r1"]
+    assert launched == [] and rs.get("would_shutdown")
+    # Unreachable/on-battery cannot prove mains is stable; no simulated start.
+    feeds["local"].update(reachable=False)
+    web._pvepower_evaluate(cfg, feeds, 1010)
+    assert not store["pvepower"]["rules"]["r1"].get("would_start")
+    # Reachable stable mains completes both halves of the dry-run episode.
+    feeds = {"local": {"reachable": True, "on_battery": False, "mains_since": 1000,
+                       "charge": 100, "runtime": 3600}}
+    web._pvepower_evaluate(cfg, feeds, 1006)
+    assert store["pvepower"]["rules"]["r1"].get("would_start")
+    assert launched == []
+
+
+def test_pve_form_validation_and_secret_retention():
+    cfg = _pve_test_cfg()
+    c, err = web._pve_save_endpoint(cfg, {
+        "eid": [""], "ename": ["Cluster"], "eurl": ["https://pve.local:8006"],
+        "etokenid": ["ups@pve!newtoken"], "esecret": ["tok-secret"]})
+    assert err == ""
+    ep = next(e for e in c["endpoints"] if e["token_id"] == "ups@pve!newtoken")
+    assert ep["token_secret"] == "tok-secret"
+    # editing with a blank secret retains the stored one
+    c2, err = web._pve_save_endpoint(c, {
+        "eid": [ep["id"]], "ename": ["Cluster"], "eurl": [ep["api_url"]],
+        "etokenid": [ep["token_id"]], "esecret": [""]})
+    assert err == ""
+    ep = next(e for e in c2["endpoints"] if e["id"] == ep["id"])
+    assert ep["token_secret"] == "tok-secret"
+    c3, err = web._pve_save_rule(c2, {
+        "rid": [""], "rname": ["database"], "renabled": ["1"],
+        "rendpoint": [ep["id"]], "rnode": ["pve1"], "rkind": ["lxc"],
+        "rvmid": ["101"], "feeds": ["local"], "rlogic": ["any"],
+        "rshutdown": ["1"], "rstartup": ["1"], "rdelay": ["10"],
+        "rstartdelay": ["20"], "rorder": ["5"], "rforce": [""]})
+    assert err == "" and c3["rules"][0]["kind"] == "lxc"
+    assert c3["rules"][0]["vmid"] == 101 and c3["rules"][0]["feeds"] == ["local"]
+    # invalid endpoint/VMID and a rule with no action are rejected
+    bad = web._pve_save_rule(c2, {"rendpoint": ["missing"], "rnode": ["pve1"],
+                                  "rkind": ["qemu"], "rvmid": ["100"],
+                                  "rshutdown": ["1"]})[1]
+    assert "endpoint" in bad.lower()
+    noact = web._pve_save_rule(c2, {"rendpoint": [ep["id"]], "rnode": ["pve1"],
+                                    "rkind": ["qemu"], "rvmid": ["100"]})[1]
+    assert "shutdown, start" in noact
+
+
+def test_proxmox_capability_and_page_render(monkeypatch):
+    assert web.role_post_ok("admin", "/config/proxmox")
+    assert not web.role_post_ok("device", "/config/proxmox")
+    cfg = _pve_test_cfg(rules=[_pve_rule()])
+    _patch_pvepower_state(monkeypatch, cfg)
+    monkeypatch.setattr(web, "pvepower_cfg", lambda: cfg)
+    monkeypatch.setattr(web, "pvepower_state",
+                        lambda: {"feeds": {"local": {"reachable": True}},
+                                 "rules": {}})
+    h = web.pg_proxmox({"__role": "admin", "__csrf": "x"}, "")
+    assert "Proxmox Power" in h and "DRY RUN" not in h
+    assert "VM/LXC Power Rules" in h and "pve1" in h
+    ro = web.pg_proxmox({"__role": "readonly", "__csrf": "x"}, "")
+    assert "cannot change Proxmox power automation" in ro
+
+
+def test_pve_stale_pending_retries_and_dry_run_rearms(monkeypatch):
+    # A pending action stranded by a service restart becomes retryable after
+    # the bounded pending timeout rather than wedging the rule forever.
+    rs = {"shutdown_state": "pending", "shutdown_attempts": 1,
+          "shutdown_pending_ts": 1000}
+    assert not web._pvepower_retry_ok(rs, "shutdown", 1120)
+    assert web._pvepower_retry_ok(rs, "shutdown", 1121)
+    rs["shutdown_attempts"] = 3
+    assert not web._pvepower_retry_ok(rs, "shutdown", 2000)
+
+    cfg = _pve_test_cfg(dry_run=True, rules=[_pve_rule(delay_s=0, start_delay_s=0)])
+    store = _patch_pvepower_state(monkeypatch, cfg)
+    monkeypatch.setattr(web, "_pvepower_launch", lambda *a, **k: None)
+    ob = {"local": {"reachable": True, "on_battery": True, "on_since": 990,
+                    "charge": 100, "runtime": 3600}}
+    ol = {"local": {"reachable": True, "on_battery": False, "mains_since": 1000,
+                    "charge": 100, "runtime": 3600}}
+    web._pvepower_evaluate(cfg, ob, 1001)
+    web._pvepower_evaluate(cfg, ol, 1006)
+    first = dict(store["pvepower"]["rules"]["r1"])
+    assert first.get("would_shutdown") and first.get("would_start")
+    # A fresh outage clears the completed simulation and logs/marks it again.
+    ob["local"]["on_since"] = 2000
+    web._pvepower_evaluate(cfg, ob, 2011)
+    second = store["pvepower"]["rules"]["r1"]
+    assert second.get("would_shutdown") == 2011
+    assert not second.get("would_start")
