@@ -1180,3 +1180,122 @@ def test_pve_live_monitor_exposes_countdown(monkeypatch):
     assert "/config/proxmox/live.json" in h
     assert "pvefeed-state-local" in h and "pverule-state-r1" in h
     assert "waiting for trigger" in h
+
+
+def test_pve_pause_and_none_rule_forms():
+    cfg = _pve_test_cfg()
+    ep = cfg["endpoints"][0]["id"]
+    base = {"rendpoint": [ep], "rnode": ["pve1"], "rkind": ["qemu"],
+            "rvmid": ["100"], "feeds": ["local"], "rlogic": ["any"],
+            "rdelay": ["0"], "rstartdelay": ["0"], "rorder": ["100"],
+            "rforce": [""]}
+
+    c, err = web._pve_save_rule(cfg, dict(base, raction=["suspend"], rrestore=["auto"]))
+    assert err == ""
+    rule = c["rules"][0]
+    assert rule["trigger_action"] == "suspend"
+    assert rule["restore_action"] == "resume"
+    assert web._pve_trigger_word(rule) == "pause"
+    assert web._pve_restore_word(rule) == "resume"
+
+    c, err = web._pve_save_rule(cfg, dict(base, raction=["none"], rrestore=["none"]))
+    assert err == ""
+    assert c["rules"][0]["trigger_action"] == "none"
+    assert c["rules"][0]["restore_action"] == "none"
+    assert not c["rules"][0]["shutdown"] and not c["rules"][0]["startup"]
+
+    bad = web._pve_save_rule(cfg, dict(base, raction=["none"], rrestore=["auto"]))[1]
+    assert "requires" in bad
+
+
+def test_pve_pause_quick_actions_and_monitor_render():
+    cfg = _pve_test_cfg()
+    c, err = web._pve_quick_rule(cfg, {
+        "qendpoint": ["pve"], "qnode": ["pve1"], "qkind": ["qemu"],
+        "qvmid": ["100"], "qname": ["database"], "qaction": ["pause_resume"],
+        "qlogic": ["any"], "qfeeds": ["local"]})
+    assert err == ""
+    assert c["rules"][0]["trigger_action"] == "suspend"
+    assert c["rules"][0]["restore_action"] == "resume"
+
+    c, err = web._pve_quick_rule(cfg, {
+        "qendpoint": ["pve"], "qnode": ["pve1"], "qkind": ["qemu"],
+        "qvmid": ["100"], "qname": ["database"], "qaction": ["pause"],
+        "qlogic": ["any"], "qfeeds": ["local"]})
+    assert err == ""
+    assert c["rules"][0]["trigger_action"] == "suspend"
+    assert c["rules"][0]["restore_action"] == "none"
+
+    c, err = web._pve_quick_rule(cfg, {
+        "qendpoint": ["pve"], "qnode": ["pve1"], "qkind": ["qemu"],
+        "qvmid": ["100"], "qname": ["database"], "qaction": ["none"],
+        "qlogic": ["any"], "qfeeds": ["local"]})
+    assert err == ""
+    assert c["rules"][0]["trigger_action"] == "none"
+    assert c["rules"][0]["restore_action"] == "none"
+
+
+def test_pve_pause_worker_uses_suspend_and_resume(monkeypatch):
+    cfg = _pve_test_cfg(rules=[_pve_rule(
+        trigger_action="suspend", restore_action="resume")])
+    rule = cfg["rules"][0]
+    _patch_pvepower_state(monkeypatch, cfg)
+    calls = []
+
+    def fake_info(ep, r):
+        qmp = "paused" if calls else "running"
+        return {"status": "running", "qmpstatus": qmp}, ""
+
+    def fake_command(ep, r, action, force_after=None):
+        calls.append((action, force_after))
+        return True, "accepted"
+
+    monkeypatch.setattr(web, "pve_guest_info", fake_info)
+    monkeypatch.setattr(web, "pve_guest_command", fake_command)
+    monkeypatch.setattr(web, "log_event", lambda *a, **k: None)
+
+    web._pvepower_execute(cfg, rule, "shutdown", "test outage")
+    web._pvepower_execute(cfg, rule, "start", "power restored")
+    assert calls == [("suspend", None), ("resume", None)]
+
+
+def test_pve_none_action_evaluates_without_power_command(monkeypatch):
+    cfg = _pve_test_cfg(rules=[_pve_rule(
+        shutdown=False, startup=False, trigger_action="none",
+        restore_action="none", delay_s=0)])
+    _patch_pvepower_state(monkeypatch, cfg)
+    launched = []
+    monkeypatch.setattr(web, "_pvepower_launch",
+                        lambda cfg, rule, action, reason="": launched.append(action))
+    feeds = {"local": {"reachable": True, "on_battery": True, "on_since": 990,
+                       "charge": 100, "runtime": 3600}}
+    web._pvepower_evaluate(cfg, feeds, 1001)
+    assert launched == []
+
+
+def test_pve_already_paused_completion_rearms_rule(monkeypatch):
+    cfg = _pve_test_cfg(rules=[_pve_rule(
+        trigger_action="suspend", restore_action="resume",
+        delay_s=0, start_delay_s=0)])
+    store = _patch_pvepower_state(monkeypatch, cfg)
+    store["pvepower"]["rules"]["r1"] = {"shutdown_state": "sent"}
+    monkeypatch.setattr(web, "_pvepower_launch", lambda *a, **k: None)
+    mains = {"local": {"reachable": True, "on_battery": False,
+                       "mains_since": 990, "charge": 100, "runtime": 3600}}
+    web._pvepower_evaluate(cfg, mains, 1001)
+    assert "shutdown_state" not in store["pvepower"]["rules"]["r1"]
+
+
+def test_pve_pause_actions_rendered(monkeypatch):
+    cfg = _pve_test_cfg()
+    store = _patch_pvepower_state(monkeypatch, cfg)
+    store[web.PVEPOWER_GUESTS_KEY] = {"pve": {"ts": 1000, "guests": [
+        {"vmid": 100, "node": "pve1", "kind": "qemu", "name": "database",
+         "status": "running", "template": False}]}}
+    monkeypatch.setattr(web, "pvepower_cfg", lambda: cfg)
+    monkeypatch.setattr(web, "pvepower_state",
+                        lambda: {"feeds": {}, "rules": {}})
+    h = web.pg_proxmox({"__role": "admin", "__csrf": "x"}, "")
+    assert "Pause on UPS trigger" in h
+    assert "Do nothing (monitor only)" in h
+    assert "Pause/suspend this guest" in h

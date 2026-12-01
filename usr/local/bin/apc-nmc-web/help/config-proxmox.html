@@ -57,6 +57,13 @@ For each guest choose:</p>
   back on after mains has remained stable.</li>
  <li><b>Shutdown only</b> — the guest is protected against battery exhaustion
   but is not started automatically.</li>
+ <li><b>Pause on UPS trigger → resume on restore</b> — uses Proxmox
+  suspend/resume without writing memory to disk. This stops guest CPU use,
+  but the guest memory remains in the host RAM; if the host also loses power,
+  the paused guest state is lost.</li>
+ <li><b>Pause only</b> — pause/suspend without automatic resume.</li>
+ <li><b>Do nothing</b> — explicit monitor-only assignment; no guest power
+  command is sent.</li>
 </ul>
 <p>Choose every UPS feed powering the guest. <b>ANY</b> is appropriate for a
 single feed or split non-redundant loads; <b>ALL</b> is appropriate for
@@ -96,10 +103,10 @@ and force-stop overrides.</p>
 </ul>
 
 <h4>Manual actions and reset</h4>
-<p>Each rule has Test, Start, Shutdown and Remove actions. Manual power
-actions are real even in dry-run mode — dry run governs automation, not an
-explicit button press. <i>Reset automation state</i> clears trigger/action
-bookkeeping without touching guest power.</p>
+<p>Each rule has Test, Start, Shutdown, Pause, Resume and Remove actions.
+Manual power actions are real even in dry-run mode — dry run governs
+automation, not an explicit button press. <i>Reset automation state</i>
+clears trigger/action bookkeeping without touching guest power.</p>
 
 <h4>Scope</h4>
 <p>This integration controls VM and LXC guests directly. It does not shut

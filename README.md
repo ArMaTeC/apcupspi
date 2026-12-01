@@ -245,8 +245,8 @@ from PVE-UPS, adapted for guest automation:
 - discover cluster VM/LXC guests into an assignment table and protect them
   without typing node/type/VMID manually;
 - use per-rule **ANY** or **ALL** feed logic (useful for redundant power
-  supplies), ordering, shutdown/start delays and an optional force-stop
-  timeout enforced by Proxmox;
+  supplies), ordering, shutdown/pause and start/resume delays, and an optional
+  force-stop timeout enforced by Proxmox after shutdown;
 - keep episode state across service restarts, bound action retries, and only
   start guests that this automation actually shut down after mains has been
   stable for the configured period;
@@ -267,11 +267,15 @@ pveum user token add ups@pve shutdown --privsep 0
 
 The endpoint **Test** button checks connectivity and privileges; **Discover**
 loads the cluster's VM/LXC guests into the assignment table. Choose
-**Shutdown on UPS trigger → start on restore** for normal protection, or
-**Shutdown only** when a guest must stay off after an outage. The custom rule
-form adds delays, ordering and force-stop overrides. Manual Start/Shutdown
-buttons are real actions even while automation is in dry-run. This feature
-controls guests directly; it does **not** power off the Proxmox host itself.
+**Shutdown on UPS trigger → start on restore** for normal protection,
+**Shutdown only** when a guest must stay off after an outage,
+**Pause on UPS trigger → resume on restore** to stop guest CPU use through
+Proxmox suspend/resume, or **Do nothing** for an explicit monitor-only
+assignment. Pause does not write guest memory to disk: if the host also loses
+power, the paused guest state is lost. The custom rule form adds delays,
+ordering and force-stop overrides. Manual Start/Shutdown/Pause/Resume buttons
+are real actions even while automation is in dry-run. This feature controls
+guests directly; it does **not** power off the Proxmox host itself.
 
 ## 🔔 Alerts
 

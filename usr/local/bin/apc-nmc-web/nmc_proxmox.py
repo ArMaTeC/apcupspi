@@ -7,8 +7,8 @@ small, stdlib-only subset of the PVE-UPS appliance model inside the NMC UI:
 * AND/OR feed logic per guest rule,
 * time/runtime/charge/low-battery shutdown triggers,
 * dry-run-first safety, persisted episode state and bounded retries,
-* orderly qemu/LXC shutdown, optional force-stop, and automatic start after
-  mains power has been stable again.
+* orderly qemu/LXC shutdown or pause/suspend, optional force-stop after
+  shutdown, and automatic start/resume after mains power has been stable again.
 
 Only Proxmox API tokens are used; no SSH or host agents are involved.
 """
@@ -176,6 +176,32 @@ def _pve_rule_label(rule):
     name = rule.get("name") or "%s %s" % (kind, rule.get("vmid", "?"))
     return "%s (%s:%s/%s)" % (name, rule.get("endpoint", "?"),
                               rule.get("node", "?"), rule.get("vmid", "?"))
+
+
+def _pve_trigger_action(rule):
+    """Configured outage action, compatible with pre-action-name rules."""
+    act = rule.get("trigger_action")
+    if act in ("shutdown", "suspend", "none"):
+        return act
+    return "shutdown" if rule.get("shutdown") else "none"
+
+
+def _pve_restore_action(rule):
+    """Configured recovery action, derived for pre-action-name rules."""
+    act = rule.get("restore_action")
+    if act in ("start", "resume", "none"):
+        return act
+    if not rule.get("startup"):
+        return "none"
+    return "resume" if _pve_trigger_action(rule) == "suspend" else "start"
+
+
+def _pve_trigger_word(rule):
+    return "pause" if _pve_trigger_action(rule) == "suspend" else "shutdown"
+
+
+def _pve_restore_word(rule):
+    return "resume" if _pve_restore_action(rule) == "resume" else "start"
 
 
 # ------------------------------------------------------------ read-only NUT feeds
@@ -502,17 +528,25 @@ def _pve_guest_path(rule):
                                 rule.get("vmid", ""))
 
 
-def pve_guest_status(ep, rule):
+def pve_guest_info(ep, rule):
+    """Current guest status object -> (dict, error)."""
     ok, data = _pve_api(ep, "GET", _pve_guest_path(rule) + "/status/current", timeout=8)
     if not ok:
-        return "", str(data)
+        return {}, str(data)
     if isinstance(data, dict):
-        return str(data.get("status") or ""), ""
-    return "", "unexpected status response"
+        return data, ""
+    return {}, "unexpected status response"
+
+
+def pve_guest_status(ep, rule):
+    data, err = pve_guest_info(ep, rule)
+    if err:
+        return "", err
+    return str(data.get("status") or ""), ""
 
 
 def pve_guest_command(ep, rule, action, force_after=None):
-    """Issue start/shutdown/stop for one guest. Returns (ok,message)."""
+    """Issue start/shutdown/stop/suspend/resume for one guest. Returns (ok,message)."""
     path = _pve_guest_path(rule) + "/status/" + action
     data = {}
     if action == "shutdown" and force_after:
@@ -602,28 +636,42 @@ def _pvepower_execute(cfg, rule, action, reason=""):
                                     "Proxmox endpoint no longer exists")
             return
         if action == "shutdown":
+            trigger_action = _pve_trigger_action(rule)
+            if trigger_action == "none":
+                _pvepower_finish_action(rule["id"], action, True,
+                                        "no outage action configured")
+                return
+            word = "pause" if trigger_action == "suspend" else "shutdown"
             force = rule.get("force_stop_after_s")
             if force is None:
                 force = cfg.get("force_stop_after_s")
-            ok, msg = pve_guest_command(ep, rule, "shutdown", force)
+            info, _info_err = pve_guest_info(ep, rule)
+            if trigger_action == "suspend" and info.get("qmpstatus") == "paused":
+                log_event("Proxmox: %s is already paused; automation will not resume it." % label,
+                          "info", kind="other")
+                _pvepower_finish_action(rule["id"], action, True, "already paused")
+                return
+            command = "suspend" if trigger_action == "suspend" else "shutdown"
+            ok, msg = pve_guest_command(
+                ep, rule, command, force if trigger_action == "shutdown" else None)
             if ok:
-                log_event("Proxmox: shutdown requested for %s (%s)." % (label, reason or "UPS trigger"),
+                log_event("Proxmox: %s requested for %s (%s)." %
+                          (word, label, reason or "UPS trigger"),
                           "warn", kind="shutdown")
                 _pvepower_finish_action(rule["id"], action, True, msg,
                                         {"stopped_by_us": True,
                                          "shutdown_at": int(time.time())})
                 # Best-effort verification/force-stop. Failure here is logged but
                 # does not retract the accepted shutdown command.
-                if force:
+                if trigger_action == "shutdown" and force:
                     deadline = time.time() + int(force) + 15
                     time.sleep(min(5, int(force)))
+                    status = ""
                     while time.time() < deadline:
                         status, _err = pve_guest_status(ep, rule)
                         if status and status != "running":
                             break
                         time.sleep(5)
-                    else:
-                        pass
                     if status in ("", "running"):
                         # Unknown is treated as still running: the safe failure
                         # is one rejected stop request, not a guest left up.
@@ -635,25 +683,44 @@ def _pvepower_execute(cfg, rule, action, reason=""):
                             log_event("Proxmox: %s still running and force-stop failed: %s" %
                                       (label, msg2), "crit", kind="shutdown")
             else:
-                log_event("Proxmox: shutdown of %s failed: %s" % (label, msg),
+                log_event("Proxmox: %s of %s failed: %s" % (word, label, msg),
                           "crit", kind="shutdown")
                 _pvepower_finish_action(rule["id"], action, False, msg)
         elif action == "start":
-            status, _err = pve_guest_status(ep, rule)
-            if status == "running":
+            restore_action = _pve_restore_action(rule)
+            if restore_action == "none":
+                _pvepower_finish_action(rule["id"], action, True,
+                                        "no recovery action configured")
+                return
+            word = "resume" if restore_action == "resume" else "start"
+            info, info_err = pve_guest_info(ep, rule)
+            status = str(info.get("status") or "")
+            qmpstatus = str(info.get("qmpstatus") or "")
+            if restore_action == "start" and status == "running":
                 log_event("Proxmox: %s is already running; start skipped." % label,
                           "info", kind="other")
                 _pvepower_finish_action(rule["id"], action, True,
                                         "already running", {"started_at": int(time.time())})
                 return
-            ok, msg = pve_guest_command(ep, rule, "start")
+            if restore_action == "resume" and qmpstatus and qmpstatus != "paused":
+                log_event("Proxmox: %s is not paused; resume skipped." % label,
+                          "info", kind="other")
+                _pvepower_finish_action(rule["id"], action, True,
+                                        "not paused", {"started_at": int(time.time())})
+                return
+            if not info and info_err:
+                log_event("Proxmox: %s of %s failed: %s" % (word, label, info_err),
+                          "crit", kind="other")
+                _pvepower_finish_action(rule["id"], action, False, info_err)
+                return
+            ok, msg = pve_guest_command(ep, rule, restore_action)
             if ok:
-                log_event("Proxmox: start requested for %s (power restored)." % label,
+                log_event("Proxmox: %s requested for %s (power restored)." % (word, label),
                           "info", kind="other")
                 _pvepower_finish_action(rule["id"], action, True, msg,
                                         {"started_at": int(time.time())})
             else:
-                log_event("Proxmox: start of %s failed: %s" % (label, msg),
+                log_event("Proxmox: %s of %s failed: %s" % (word, label, msg),
                           "crit", kind="other")
                 _pvepower_finish_action(rule["id"], action, False, msg)
     except Exception as exc:
@@ -723,13 +790,14 @@ def _pvepower_evaluate(cfg, feeds, now):
                     changed = True
                 elapsed = now - int(rs.get("trigger_since") or now)
                 delay = int(rule.get("delay_s") or 0)
-                if rule.get("shutdown") and elapsed >= delay:
+                if _pve_trigger_action(rule) != "none" and elapsed >= delay:
                     if cfg.get("dry_run"):
                         if not rs.get("would_shutdown"):
                             rs["would_shutdown"] = int(now)
                             changed = True
-                            log_event("Proxmox DRY RUN: would shut down %s (%s)." %
-                                      (_pve_rule_label(rule), reason), "warn", kind="shutdown")
+                            log_event("Proxmox DRY RUN: would %s %s (%s)." %
+                                      (_pve_trigger_word(rule), _pve_rule_label(rule), reason),
+                                      "warn", kind="shutdown")
                     elif _pvepower_retry_ok(rs, "shutdown", now):
                         _pvepower_mark_pending_state(rules_state, rule["id"], "shutdown", now)
                         actions.append((rule, "shutdown", reason))
@@ -743,9 +811,9 @@ def _pvepower_evaluate(cfg, feeds, now):
                 # in dry-run it is the evidence that allows the recovery half
                 # of the simulation to report "would start" as well.
 
-            # Start only guests this automation actually shut down, and only
-            # once every feed selected for the rule has been reachable on
-            # mains for the configured stability period. A silent UPS never
+            # Recover only guests this automation actually shut down or paused,
+            # and only once every feed selected for the rule has been reachable
+            # on mains for the configured stability period. A silent UPS never
             # vouches for mains.
             ids = _pve_rule_feed_ids(rule, cfg)
             mains_ok = bool(ids) and all(
@@ -760,23 +828,31 @@ def _pvepower_evaluate(cfg, feeds, now):
                 really_stopped = bool(rs.get("stopped_by_us") and
                                       rs.get("shutdown_state") == "sent")
                 if really_stopped or virtual_stopped:
-                    if rule.get("startup") and not triggered and restore_elapsed >= start_delay:
+                    if _pve_restore_action(rule) != "none" and not triggered and restore_elapsed >= start_delay:
                         if cfg.get("dry_run"):
                             if not rs.get("would_start"):
                                 rs["would_start"] = int(now)
                                 changed = True
-                                log_event("Proxmox DRY RUN: would start %s (power restored)." %
-                                          _pve_rule_label(rule), "info", kind="other")
+                                log_event("Proxmox DRY RUN: would %s %s (power restored)." %
+                                          (_pve_restore_word(rule), _pve_rule_label(rule)),
+                                          "info", kind="other")
                         elif _pvepower_retry_ok(rs, "start", now):
                             _pvepower_mark_pending_state(rules_state, rule["id"], "start", now)
                             actions.append((rule, "start", "power restored"))
                             changed = True
-                    elif not rule.get("startup"):
-                        # No automatic start requested: the episode is complete
+                    elif _pve_restore_action(rule) == "none":
+                        # No automatic recovery requested: the episode is complete
                         # once mains is stable, so re-arm for the next outage.
                         for k in ("shutdown_state", "shutdown_attempts", "stopped_by_us"):
                             rs.pop(k, None)
                         changed = True
+                elif rs.get("shutdown_state") == "sent" and not rs.get("stopped_by_us"):
+                    # The guest was already in the requested end state before
+                    # automation acted (for example manually paused), so there
+                    # is nothing to recover but the rule must still re-arm.
+                    for k in ("shutdown_state", "shutdown_attempts", "stopped_by_us"):
+                        rs.pop(k, None)
+                    changed = True
             else:
                 if rs.pop("restore_since", None) is not None:
                     changed = True
@@ -890,20 +966,20 @@ def _pve_rule_live_text(rule, rs, feeds, cfg, now):
         state.append("triggered")
         elapsed = _pve_elapsed(now, rs.get("trigger_since"))
         delay = int(rule.get("delay_s") or 0)
-        if rule.get("shutdown") and not rs.get("shutdown_state") \
+        if _pve_trigger_action(rule) != "none" and not rs.get("shutdown_state") \
                 and not rs.get("would_shutdown") and elapsed < delay:
-            state.append("shutdown in %ds" % (delay - elapsed))
+            state.append("%s in %ds" % (_pve_trigger_word(rule), delay - elapsed))
     if rs.get("restore_since") and not rs.get("start_state") \
             and not rs.get("would_start"):
         state.append("power stable %ds" % _pve_elapsed(now, rs.get("restore_since")))
     if rs.get("shutdown_state"):
-        state.append("shutdown " + str(rs.get("shutdown_state")))
+        state.append(_pve_trigger_word(rule) + " " + str(rs.get("shutdown_state")))
     if rs.get("start_state"):
-        state.append("start " + str(rs.get("start_state")))
+        state.append(_pve_restore_word(rule) + " " + str(rs.get("start_state")))
     if rs.get("would_shutdown"):
-        state.append("would shutdown (dry run)")
+        state.append("would %s (dry run)" % _pve_trigger_word(rule))
     if rs.get("would_start"):
-        state.append("would start (dry run)")
+        state.append("would %s (dry run)" % _pve_restore_word(rule))
     if rs.get("last_error"):
         state.append("error: " + str(rs.get("last_error")))
     if state:
@@ -1126,10 +1202,28 @@ def _pve_save_rule(cfg, form):
     force = _pve_int(force_raw, None, 5, 3600) if force_raw else None
     if delay is None or start_delay is None or order is None:
         return None, "Delay/start delay/order values are invalid."
-    shutdown = bool(form.get("rshutdown"))
-    startup = bool(form.get("rstartup"))
-    if not shutdown and not startup:
+    if "raction" in form:
+        trigger_action = _fv(form, "raction", "shutdown")
+    else:
+        # Compatibility with the original checkbox form.
+        trigger_action = "shutdown" if form.get("rshutdown") else "none"
+    if trigger_action not in ("shutdown", "suspend", "none"):
+        return None, "Choose a valid outage action."
+    if "rrestore" in form:
+        restore_mode = _fv(form, "rrestore", "auto")
+    else:
+        restore_mode = "auto" if form.get("rstartup") else "none"
+    if restore_mode not in ("auto", "none"):
+        return None, "Choose a valid recovery action."
+    if trigger_action == "none" and "raction" not in form and not form.get("rstartup"):
         return None, "A rule must shutdown, start, or both."
+    if trigger_action == "none" and restore_mode == "auto":
+        return None, "Automatic recovery requires a shutdown or pause outage action."
+    shutdown = trigger_action != "none"
+    startup = restore_mode == "auto"
+    restore_action = "none"
+    if startup:
+        restore_action = "resume" if trigger_action == "suspend" else "start"
     dupe = _pve_rule_for_guest(c, epid, node, kind, vmid, ignore_rid=rid)
     if dupe:
         return None, ("A rule already exists for that guest: %s." %
@@ -1137,7 +1231,9 @@ def _pve_save_rule(cfg, form):
     rule = {"id": rid, "name": name, "enabled": bool(form.get("renabled")),
             "endpoint": epid, "node": node, "kind": kind, "vmid": vmid,
             "feeds": feeds, "logic": logic, "shutdown": shutdown,
-            "startup": startup, "delay_s": delay, "start_delay_s": start_delay,
+            "startup": startup, "trigger_action": trigger_action,
+            "restore_action": restore_action,
+            "delay_s": delay, "start_delay_s": start_delay,
             "order": order, "force_stop_after_s": force}
     if existing:
         c["rules"] = [rule if r.get("id") == rid else r for r in c["rules"]]
@@ -1149,7 +1245,7 @@ def _pve_save_rule(cfg, form):
 
 
 def _pve_quick_rule(cfg, form):
-    """Create a protect/shutdown-only rule directly from a discovered guest row."""
+    """Create a power-action rule directly from a discovered guest row."""
     c = _json_copy(cfg)
     epid = _fv(form, "qendpoint")
     if not _pve_find(c["endpoints"], epid):
@@ -1166,7 +1262,7 @@ def _pve_quick_rule(cfg, form):
     if _pve_rule_for_guest(c, epid, node, kind, vmid):
         return None, "A rule already exists for that guest."
     action = _fv(form, "qaction", "protect")
-    if action not in ("protect", "shutdown"):
+    if action not in ("protect", "shutdown", "pause_resume", "pause", "none"):
         return None, "Choose a valid guest action."
     feeds = []
     for fid in form.get("qfeeds", []):
@@ -1181,10 +1277,21 @@ def _pve_quick_rule(cfg, form):
     name = (_fv(form, "qname") or "%s %s" % (kind_label, vmid))[:64]
     rid = _pve_unique_id(name or ("guest" + str(vmid)),
                          {r.get("id") for r in c["rules"]})
+    if action in ("pause", "pause_resume"):
+        trigger_action = "suspend"
+    elif action == "none":
+        trigger_action = "none"
+    else:
+        trigger_action = "shutdown"
+    startup = action in ("protect", "pause_resume")
+    restore_action = "none"
+    if startup:
+        restore_action = "resume" if trigger_action == "suspend" else "start"
     rule = {"id": rid, "name": name, "enabled": True,
             "endpoint": epid, "node": node, "kind": kind, "vmid": vmid,
             "feeds": feeds, "logic": logic,
-            "shutdown": True, "startup": action == "protect",
+            "shutdown": trigger_action != "none", "startup": startup,
+            "trigger_action": trigger_action, "restore_action": restore_action,
             "delay_s": 0, "start_delay_s": 0, "order": 100,
             "force_stop_after_s": None}
     c["rules"].append(rule)
@@ -1210,7 +1317,7 @@ def pvepower_manual_action(cfg, rule, action):
     ep = _pve_endpoint(cfg, rule)
     if not ep:
         return "msg-err", "The rule's Proxmox endpoint no longer exists."
-    if action not in ("start", "shutdown", "stop"):
+    if action not in ("start", "shutdown", "stop", "suspend", "resume"):
         return "msg-err", "Unknown action."
     force = rule.get("force_stop_after_s")
     if force is None:
@@ -1218,13 +1325,14 @@ def pvepower_manual_action(cfg, rule, action):
     ok, msg = pve_guest_command(ep, rule, action,
                                 force if action == "shutdown" else None)
     label = _pve_rule_label(rule)
+    shown = "pause" if action == "suspend" else action
     if ok:
-        log_event("Proxmox: manual %s requested for %s." % (action, label),
-                  "warn" if action != "start" else "info", kind="other")
-        return "msg-ok", "%s command accepted for %s." % (action.capitalize(), label)
-    log_event("Proxmox: manual %s failed for %s: %s" % (action, label, msg),
+        log_event("Proxmox: manual %s requested for %s." % (shown, label),
+                  "info" if action in ("start", "resume") else "warn", kind="other")
+        return "msg-ok", "%s command accepted for %s." % (shown.capitalize(), label)
+    log_event("Proxmox: manual %s failed for %s: %s" % (shown, label, msg),
               "crit", kind="other")
-    return "msg-err", "%s failed for %s: %s" % (action.capitalize(), label, msg)
+    return "msg-err", "%s failed for %s: %s" % (shown.capitalize(), label, msg)
 
 
 def do_proxmox(form):
@@ -1304,7 +1412,8 @@ def do_proxmox(form):
             if not rule:
                 return "msg-err", "Guest rule not found."
             return _pvepower_test_rule(cfg, rule)
-        if act in ("manual_start", "manual_shutdown", "manual_stop"):
+        if act in ("manual_start", "manual_shutdown", "manual_stop",
+                   "manual_suspend", "manual_resume"):
             rule = _pve_find(cfg.get("rules", []), _fv(form, "rid"))
             if not rule:
                 return "msg-err", "Guest rule not found."
@@ -1443,6 +1552,8 @@ def _pve_rule_form(d, cfg, rule=None):
     if not endpoints:
         return '<p class="note">Add a Proxmox cluster before creating guest rules.</p>'
     guest_options = _pve_discovered_guest_options(cfg, rule)
+    trigger_action = _pve_trigger_action(rule) if rule else "shutdown"
+    restore_mode = "auto" if (not rule or _pve_restore_action(rule) != "none") else "none"
 
     rows = []
     rows.append('<tr><td class="lbl">Rule Name</td><td>'
@@ -1476,12 +1587,19 @@ def _pve_rule_form(d, cfg, rule=None):
                 % (tip("ANY suits split loads; ALL suits redundant power supplies where every feed must fail"),
                    " selected" if rule.get("logic", "any") == "any" else "",
                    " selected" if rule.get("logic") == "all" else ""))
-    rows.append('<tr><td class="lbl">When UPS Trigger Fires</td><td>'
-                '<label class="f" style="font-weight:normal">%s shut down this guest</label></td></tr>'
-                % _pve_check("rshutdown", rule.get("shutdown", True)))
-    rows.append('<tr><td class="lbl">When Power Is Restored</td><td>'
-                '<label class="f" style="font-weight:normal">%s start this guest after stable mains</label></td></tr>'
-                % _pve_check("rstartup", rule.get("startup", True)))
+    rows.append('<tr><td class="lbl">When UPS Trigger Fires%s</td><td><select name="raction">'
+                '<option value="shutdown"%s>Shut down this guest</option>'
+                '<option value="suspend"%s>Pause/suspend this guest</option>'
+                '<option value="none"%s>Do nothing (monitor only)</option></select></td></tr>'
+                % (tip("Pause uses Proxmox suspend without writing memory to disk; resume continues the running guest"),
+                   " selected" if trigger_action == "shutdown" else "",
+                   " selected" if trigger_action == "suspend" else "",
+                   " selected" if trigger_action == "none" else ""))
+    rows.append('<tr><td class="lbl">When Power Is Restored</td><td><select name="rrestore">'
+                '<option value="auto"%s>Start/resume this guest after stable mains</option>'
+                '<option value="none"%s>Do nothing</option></select></td></tr>'
+                % (" selected" if restore_mode == "auto" else "",
+                   " selected" if restore_mode == "none" else ""))
     rows.append('<tr><td class="lbl">Shutdown Delay (s)%s</td><td>'
                 '<input name="rdelay" type="number" min="0" max="86400" value="%s"></td></tr>'
                 % (tip("Extra delay after the UPS trigger has armed; use ordering/delays for dependency sequencing"),
@@ -1535,13 +1653,18 @@ def _pve_guest_cache_html(d, cfg, may):
                 assignment = '<span class="mut">template — not automated</span>'
             elif existing:
                 acts = []
-                if existing.get("shutdown"):
+                trigger_action = _pve_trigger_action(existing)
+                if trigger_action == "suspend":
+                    acts.append("pause after %ss" % int(existing.get("delay_s") or 0))
+                elif trigger_action == "shutdown":
                     acts.append("shutdown after %ss" % int(existing.get("delay_s") or 0))
-                if existing.get("startup"):
-                    acts.append("start after stable power + %ss" % int(existing.get("start_delay_s") or 0))
+                restore_action = _pve_restore_action(existing)
+                if restore_action != "none":
+                    acts.append("%s after stable power + %ss" %
+                                (_pve_restore_word(existing), int(existing.get("start_delay_s") or 0)))
                 assignment = ('<a href="#rule-%s"><span class="pill pill-ok">configured</span></a> %s'
                               % (esc(existing.get("id", "")),
-                                 esc("; ".join(acts) or "no power action")))
+                                 esc("; ".join(acts) or "monitor only")))
             elif may:
                 hidden = {
                     "qendpoint": epid, "qnode": g.get("node", ""),
@@ -1556,7 +1679,10 @@ def _pve_guest_cache_html(d, cfg, may):
                     '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
                     '<select name="qaction">'
                     '<option value="protect">Shutdown on UPS trigger &rarr; start on restore</option>'
-                    '<option value="shutdown">Shutdown only</option></select>'
+                    '<option value="shutdown">Shutdown only</option>'
+                    '<option value="pause_resume">Pause on UPS trigger &rarr; resume on restore</option>'
+                    '<option value="pause">Pause only</option>'
+                    '<option value="none">Do nothing (monitor only)</option></select>'
                     '<select name="qlogic" title="Feed logic">'
                     '<option value="any">ANY selected UPS</option>'
                     '<option value="all">ALL selected UPS feeds</option></select>'
@@ -1656,13 +1782,23 @@ def pg_proxmox(d, msg: "str | tuple" = ""):
                                     "Start this guest now?") +
                     _pve_small_post(d, "manual_shutdown", {"rid": rule["id"]}, "Shutdown", "dan",
                                     "Shut down this guest now?") +
+                    _pve_small_post(d, "manual_suspend", {"rid": rule["id"]}, "Pause", "sec",
+                                    "Pause/suspend this guest now?") +
+                    _pve_small_post(d, "manual_resume", {"rid": rule["id"]}, "Resume", "sec",
+                                    "Resume this guest now?") +
                     _pve_small_post(d, "del_rule", {"rid": rule["id"]}, "Remove", "dan",
                                     "Remove this guest rule?"))
         feeds = ",".join(rule.get("feeds") or ["*"]) + "/" + rule.get("logic", "any")
-        trigger_txt = ("shutdown after %ss" % int(rule.get("delay_s") or 0)
-                       if rule.get("shutdown") else "—")
-        restore_txt = ("start after stable power + %ss" % int(rule.get("start_delay_s") or 0)
-                       if rule.get("startup") else "—")
+        trigger_action = _pve_trigger_action(rule)
+        if trigger_action == "none":
+            trigger_txt = "do nothing"
+        else:
+            trigger_txt = "%s after %ss" % (
+                _pve_trigger_word(rule), int(rule.get("delay_s") or 0))
+        restore_action = _pve_restore_action(rule)
+        restore_txt = ("%s after stable power + %ss" %
+                       (_pve_restore_word(rule), int(rule.get("start_delay_s") or 0))
+                       if restore_action != "none" else "—")
         rrows.append("<tr id='rule-%s'><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><span id='pverule-state-%s'>%s</span></td><td>%s</td></tr>" % (
             esc(rule.get("id", "")), esc(rule.get("name") or rule.get("id")),
             "yes" if rule.get("enabled") else "no",
