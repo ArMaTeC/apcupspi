@@ -19,6 +19,7 @@ Only Proxmox API tokens are used; no SSH or host agents are involved.
 import concurrent.futures
 import copy
 import urllib.error
+import urllib.request
 from urllib.parse import urlencode
 
 PVEPOWER_CFG_KEY = "pvepower_cfg"
@@ -506,13 +507,16 @@ def pve_list_guests(ep):
     guests = []
     if isinstance(data, list):
         for ent in data:
-            if not isinstance(ent, dict) or not ent.get("vmid"):
+            if not isinstance(ent, dict):
+                continue
+            vmid_raw = ent.get("vmid")
+            if not isinstance(vmid_raw, (int, str)):
                 continue
             kind = str(ent.get("type") or "")
             if kind not in ("qemu", "lxc"):
                 continue
             guests.append({
-                "vmid": int(ent.get("vmid")),
+                "vmid": int(vmid_raw),
                 "node": str(ent.get("node") or ""),
                 "kind": kind,
                 "name": str(ent.get("name") or ""),
